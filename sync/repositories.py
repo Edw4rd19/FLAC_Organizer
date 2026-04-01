@@ -196,6 +196,10 @@ class SourceRepository:
         """
         return list(self._seen_files)
 
+    def reset_seen_files(self) -> None:
+        """Limpia el set de archivos vistos. Llamar entre runs consecutivos."""
+        self._seen_files = set()
+
     def read_metadata(self, folder: str) -> Optional[AudioMetadata]:
         """
         Lee AudioMetadata del primer FLAC encontrado en la carpeta.
@@ -366,6 +370,9 @@ class LibraryRepository:
         for src in source_files:
             name   = os.path.basename(src)
             target = os.path.join(alt_folder, name)
+            if os.path.exists(target):
+                logger.debug("ALT skip (already exists): %s", name)
+                continue
             try:
                 shutil.copy2(src, target)
                 logger.info("Copied to ALT: %s", name)

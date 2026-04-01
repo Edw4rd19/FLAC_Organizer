@@ -40,8 +40,11 @@ def _supports_color() -> bool:
     if sys.platform == "win32":
         try:
             import ctypes
-            kernel32 = ctypes.windll.kernel32  # type: ignore[attr-defined]
-            kernel32.SetConsoleMode(kernel32.GetStdHandle(-11), 7)
+            import ctypes.wintypes
+            kernel32: ctypes.WinDLL = ctypes.windll.kernel32  # type: ignore[attr-defined]
+            set_mode = kernel32["SetConsoleMode"]
+            get_handle = kernel32["GetStdHandle"]
+            set_mode(get_handle(-11), 7)
             return True
         except Exception:
             return False
@@ -120,7 +123,7 @@ def _display_result(result: AlbumResult, bar: tqdm) -> None:
         suffix = _dim(f" [{result.disk_suffix}]") if result.disk_suffix else ""
         bar.write(f"  {_bold_yellow('[ ALT ]')}  {_short(result.dest_path)}{suffix}")
         for t in result.alt_tracks:
-            reason = result.alt_reasons.get(t, "") if result.alt_reasons else ""
+            reason = result.alt_reasons.get(t, "")
             reason_str = _dim(f"  ↳  {reason}") if reason else ""
             bar.write(f"           {_dim(t)}{reason_str}")
 
@@ -136,7 +139,7 @@ def _display_result(result: AlbumResult, bar: tqdm) -> None:
 
 def _strip_quality(name: str) -> str:
     """Elimina el quality tag '[24bit-96.0kHz]' y extensiones del nombre de carpeta."""
-    name = re.sub(r"\s*\[\d+bit-[\d.]+kHz\]", "", name)
+    name = re.sub(r"\s*\[\d+bit-[\d.]+kHz]", "", name)
     name = re.sub(r",?\s*FLAC.*$", "", name, flags=re.IGNORECASE)
     return name.strip()
 
@@ -210,7 +213,8 @@ def _print_header(source: str, destination: str, highlight: int = 0) -> None:
     print(_bold_cyan("╠" + "═" * W + "╣"))
     _opt(1, "[1]", "Analyze Source",      "— scan & compare, no files copied")
     _opt(2, "[2]", "Sync to Destination", "— copy new albums to Destination")
-    _opt(3, "[3]", "Settings",            "— paths, cache management")
+    _opt(3, "[3]", "Sync to Qobuz",       "— compare library vs Qobuz catalog")
+    _opt(4, "[4]", "Settings",            "— paths, cache management")
     _opt_row("[0]", _dim, "Exit", _dim,   "")
     print(_bold_cyan("╚" + "═" * W + "╝"))
 
@@ -224,6 +228,17 @@ _BACK           = object()
 _CHANGE_PATHS_S = object()
 _INVAL_SRC      = object()
 _INVAL_DST      = object()
+
+# Submenú Sync local
+_SYNC_MENU = object()
+_SYNC_NEW  = object()
+_SYNC_ALL  = object()
+
+# Submenú Qobuz
+_QOBUZ_MENU        = object()
+_QOBUZ_ALL_LIBRARY = object()
+_QOBUZ_FROM_FILE   = object()
+_QOBUZ_FROM_ARTIST = object()
 
 
 def _print_settings_header(highlight: int = 0) -> None:
@@ -352,6 +367,182 @@ def _ask_sync_mode() -> object:
 
 
 # ---------------------------------------------------------------------------
+# Qobuz submenu
+# ---------------------------------------------------------------------------
+
+def _print_qobuz_header(highlight: int = 0) -> None:
+    title = "SYNC  TO  QOBUZ"
+
+    def _opt(n: int, key: str, label: str, desc: str) -> None:
+        if n == highlight:
+            _opt_row(key, _bold_green, label, _bold_green, desc)
+        else:
+            _opt_row(key, _white, label, _white, desc)
+
+    print()
+    print(_bold_cyan("╔" + "═" * W + "╗"))
+    pad_l = (W - len(title)) // 2
+    pad_r = W - len(title) - pad_l
+    print(_bold_cyan("║") + " " * pad_l + _bold_cyan(title) + " " * pad_r + _bold_cyan("║"))
+    print(_bold_cyan("╠" + "═" * W + "╣"))
+    _opt(1, "[1]", "All library",   "— compare every artist vs Qobuz")
+    _opt(2, "[2]", "From file",     "— load artist list from a text file")
+    _opt(3, "[3]", "Single artist", "— compare one artist vs Qobuz")
+    _opt_row("[0]", _dim, "Back", _dim, "")
+    print(_bold_cyan("╚" + "═" * W + "╝"))
+
+
+def _ask_qobuz_mode() -> object:
+    print()
+    choice = input(f"  {_bold('›')} ").strip()
+    if choice == "0":
+        return _BACK
+    if choice in ("1", "2", "3"):
+        n = int(choice)
+        _clear()
+        _print_qobuz_header(highlight=n)
+        if choice == "1": return _QOBUZ_ALL_LIBRARY
+        if choice == "2": return _QOBUZ_FROM_FILE
+        if choice == "3": return _QOBUZ_FROM_ARTIST
+    print(f"\n  {_bold_red('[!]')}  Invalid option — enter 0, 1, 2 or 3.")
+    return _ask_qobuz_mode()
+
+
+def _run_qobuz_pipeline(library: str, report_folder: str,
+                        artist_filter: "list[str] | None" = None) -> None:
+    """
+    Compara la biblioteca local contra Qobuz artista a artista.
+    Genera un JSON de reporte en report_folder.
+    Si artist_filter es None procesa toda la biblioteca.
+
+    Estrategia anti-rate-limit:
+      - Un request de búsqueda (search_artists) por artista.
+      - Un request de discografía (get_artist+albums) por artista.
+      - Pausa DELAY_BETWEEN_ARTISTS segundos entre artistas.
+      - La comparación es local (sin más requests a la API).
+    """
+    import time
+    import json
+    import datetime
+
+    DELAY_BETWEEN_ARTISTS = 1.5   # segundos entre artistas
+
+    try:
+        from qobuz import PrivateAPI, find_artist_id, fetch_discography
+        from qobuz import compare_artist, scan_library, save_catalog, load_catalog
+    except ImportError as exc:
+        print(f"\n  {_bold_red('[!]')}  Qobuz module not available: {exc}\n")
+        return
+
+    logger = logging.getLogger(__name__)
+
+    # ---- 1. Inicializar API -----------------------------------------------
+    print(f"\n  {_dim('Initializing Qobuz API...')}", end="", flush=True)
+    try:
+        api = PrivateAPI()
+        print(f"\r  {_bold_green('[OK ]')}  Qobuz API ready              ")
+    except Exception as exc:
+        print(f"\r  {_bold_red('[!]')}  Cannot initialize Qobuz API: {exc}\n")
+        return
+
+    # ---- 2. Catálogo local ------------------------------------------------
+    catalog_path = os.path.join(report_folder, "library_catalog.json")
+    print(f"  {_dim('Scanning local library...')}")
+
+    if os.path.exists(catalog_path):
+        catalog = load_catalog(catalog_path)
+        print(f"  {_bold_green('[OK ]')}  Catalog loaded  "
+              f"{_dim(f'({len(catalog)} artists)')}")
+    else:
+        catalog = scan_library(library)
+        save_catalog(catalog, catalog_path)
+        print(f"  {_bold_green('[OK ]')}  Library scanned  "
+              f"{_dim(f'({len(catalog)} artists)')}")
+
+    # ---- 3. Filtrar artistas ----------------------------------------------
+    if artist_filter:
+        artists_to_check = {
+            k: v for k, v in catalog.items()
+            if k in artist_filter
+        }
+        not_found = [a for a in artist_filter if a not in catalog]
+        if not_found:
+            print(f"\n  {_bold_yellow('[!]')}  Not found in library: "
+                  f"{_dim(', '.join(not_found))}")
+    else:
+        artists_to_check = catalog
+
+    total_artists = len(artists_to_check)
+    if not total_artists:
+        print(f"\n  {_bold_red('[!]')}  No artists to process.\n")
+        return
+
+    print(f"\n  {_dim('Processing')}  {_bold_cyan(str(total_artists))}  "
+          f"{_dim('artist(s)...')}\n")
+
+    # ---- 4. Comparar artista a artista ------------------------------------
+    report: dict = {}
+    upgrades_total = 0
+    missing_total  = 0
+
+    for idx, (artist_name, local_albums) in enumerate(artists_to_check.items(), 1):
+        prefix = f"  [{idx:>3}/{total_artists}]  {_white(artist_name[:35].ljust(35))}"
+
+        qobuz_id = find_artist_id(api, artist_name)
+        if qobuz_id is None:
+            print(f"{prefix}  {_dim('— not found on Qobuz')}")
+            report[artist_name] = {
+                "error": "Not found on Qobuz",
+                "upgrades_available": [], "missing_in_local": [], "up_to_date": [],
+            }
+            time.sleep(DELAY_BETWEEN_ARTISTS)
+            continue
+
+        qobuz_albums = fetch_discography(api, qobuz_id)
+        result       = compare_artist(local_albums, qobuz_albums, artist_name)
+        report[artist_name] = result
+
+        u  = len(result["upgrades_available"])
+        m  = len(result["missing_in_local"])
+        upgrades_total += u
+        missing_total  += m
+
+        status = ""
+        if u:   status += f"  {_bold_yellow(f'⬆ {u}')}"
+        if m:   status += f"  {_bold_red(f'○ {m}')}"
+        if not u and not m: status = f"  {_dim('✓ up to date')}"
+        print(f"{prefix}{status}")
+
+        logger.info("Qobuz check: %s — %d upgrades, %d missing", artist_name, u, m)
+
+        # Pausa cortés entre artistas para no saturar la API
+        if idx < total_artists:
+            time.sleep(DELAY_BETWEEN_ARTISTS)
+
+    # ---- 5. Guardar reporte -----------------------------------------------
+    ts          = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
+    report_path = os.path.join(report_folder, f"qobuz_report_{ts}.json")
+    os.makedirs(report_folder, exist_ok=True)
+    with open(report_path, "w", encoding="utf-8") as f:
+        json.dump(report, f, ensure_ascii=False, indent=2)
+
+    # ---- 6. Resumen -------------------------------------------------------
+    print()
+    print(_bold_cyan("╔" + "═" * W + "╗"))
+    _inner(_bold_cyan("  QOBUZ  SYNC  COMPLETE"))
+    print(_bold_cyan("╠" + "═" * W + "╣"))
+    _inner(_dim("  Artists processed  :  ") + _bold(str(total_artists)))
+    _inner_div()
+    _inner("  " + _bold_yellow(f"[ ⬆ ]  {upgrades_total:>4}") + _dim("  album(s) with better quality on Qobuz"))
+    _inner("  " + _bold_red(  f"[ ○ ]  {missing_total:>4}")  + _dim("  album(s) not in local library"))
+    _inner_div()
+    _inner(_dim("  Report saved  →  ") + _white(_short(report_path, W - 20)))
+    print(_bold_cyan("╚" + "═" * W + "╝"))
+    print()
+    input(f"  {_dim('Press Enter to return to menu…')}")
+
+
+# ---------------------------------------------------------------------------
 # Menú principal
 # ---------------------------------------------------------------------------
 
@@ -360,7 +551,7 @@ def _ask_mode(source: str, destination: str) -> "bool | object | None":
     print()
     choice = input(f"  {_bold('›')} ").strip()
 
-    if choice in ("0", "1", "2", "3"):
+    if choice in ("0", "1", "2", "3", "4"):
         n = int(choice)
         if n > 0:
             _clear()
@@ -368,9 +559,10 @@ def _ask_mode(source: str, destination: str) -> "bool | object | None":
         if choice == "0": return None
         if choice == "1": return False
         if choice == "2": return _SYNC_MENU
-        if choice == "3": return _SETTINGS
+        if choice == "3": return _QOBUZ_MENU
+        if choice == "4": return _SETTINGS
 
-    print(f"\n  {_bold_red('[!]')}  Invalid option — enter 0, 1, 2 or 3.")
+    print(f"\n  {_bold_red('[!]')}  Invalid option — enter 0, 1, 2, 3 or 4.")
     return _ask_mode(source, destination)
 
 
@@ -483,6 +675,7 @@ def _run_pipeline(
         logger.info("Source cache saved (%d entries)", len(source_cache))
         library_cache.save()
         logger.info("Library cache saved (%d entries)", len(library_cache))
+        source_repo.reset_seen_files()   # limpiar entre runs consecutivos
 
     csv_path = reporter.save_csv(results)
     logger.info("Pipeline completed. CSV: %s", csv_path)
@@ -495,7 +688,6 @@ def _show_results_screen(results: list, reporter: ReportService, csv_path: str) 
     Muestra conteos dentro de la caja del mismo estilo que el menú principal.
     [V] despliega el detalle completo de NEW / ALT / ERR con colores.
     """
-    from .models import SyncStatus
 
     new_r   = [r for r in results if r.status == SyncStatus.NEW]
     alt_r   = [r for r in results if r.status == SyncStatus.ALT]
@@ -593,7 +785,7 @@ def run_menu(source: str, library: str, report_folder: str,
         for msg in missing:
             print(f"  {_bold_red('[!]')}  Path not found  —  {_dim(msg.strip())}")
             logger.error("Path not found: %s", msg.strip())
-        print(f"\n  {_dim('Use [3] Settings to update paths or check your drives.')}")
+        print(f"\n  {_dim('Use [4] Settings to update paths or check your drives.')}")
         source  = source  if os.path.isdir(source)  else ""
         library = library if os.path.isdir(library) else ""
 
@@ -617,6 +809,64 @@ def run_menu(source: str, library: str, report_folder: str,
             logger.info("User exited.")
             break
 
+        if choice is _QOBUZ_MENU:
+            # ---- Submenú Sync to Qobuz -----------------------------------
+            if not library:
+                print(f"\n  {_bold_red('[!]')}  Destination not configured — use Settings.\n")
+                continue
+            while True:
+                _print_qobuz_header()
+                action = _ask_qobuz_mode()
+
+                if action is _BACK:
+                    _clear()
+                    _print_header(source, library)
+                    break
+
+                elif action is _QOBUZ_ALL_LIBRARY:
+                    _run_qobuz_pipeline(library, report_folder)
+                    _clear()
+                    _print_header(source, library)
+                    break
+
+                elif action is _QOBUZ_FROM_FILE:
+                    print()
+                    fpath = input(f"  {_dim('Path to artist list (.txt, one per line)  ›')} ").strip()
+                    if not os.path.isfile(fpath):
+                        print(f"  {_bold_red('[!]')}  File not found.\n")
+                        input(f"  {_dim('Press Enter to continue…')}")
+                        _clear()
+                        _print_qobuz_header(highlight=2)
+                        continue
+                    with open(fpath, encoding="utf-8") as f:
+                        artists = [l.strip() for l in f if l.strip()]
+                    if not artists:
+                        print(f"  {_bold_red('[!]')}  File is empty.\n")
+                        input(f"  {_dim('Press Enter to continue…')}")
+                        _clear()
+                        _print_qobuz_header(highlight=2)
+                        continue
+                    print(f"  {_dim(f'{len(artists)} artist(s) loaded')}")
+                    _run_qobuz_pipeline(library, report_folder,
+                                        artist_filter=artists)
+                    _clear()
+                    _print_header(source, library)
+                    break
+
+                elif action is _QOBUZ_FROM_ARTIST:
+                    print()
+                    artist = input(f"  {_dim('Artist name  ›')} ").strip()
+                    if not artist:
+                        _clear()
+                        _print_qobuz_header(highlight=3)
+                        continue
+                    _run_qobuz_pipeline(library, report_folder,
+                                        artist_filter=[artist])
+                    _clear()
+                    _print_header(source, library)
+                    break
+            continue
+
         if choice is _SETTINGS:
             # ---- Submenú Settings ----------------------------------------
             while True:
@@ -633,7 +883,7 @@ def run_menu(source: str, library: str, report_folder: str,
                     if new_source != source or new_library != library:
                         source, library = new_source, new_library
                         source_repo, library_repo = _build_repos(source, library)
-                        source_repo._seen_files = set()
+                        source_repo.reset_seen_files()
                         logger.info("Paths updated — Source: %s | Destination: %s",
                                     source, library)
                     _clear()
@@ -642,14 +892,16 @@ def run_menu(source: str, library: str, report_folder: str,
                 elif action is _INVAL_SRC:
                     _invalidate_cache(source_cache_file, "Source", logger)
                     # Reiniciar instancia en memoria para que no reescriba el archivo borrado
-                    source_cache.__init__(source_cache_file)  # type: ignore[misc]
+                    source_cache = MD5Cache(source_cache_file)
+                    source_repo  = SourceRepository(source, extension, source_cache)
                     input(f"  {_dim('Press Enter to continue…')}")
                     _clear()
                     _print_settings_header()
 
                 elif action is _INVAL_DST:
                     _invalidate_cache(library_cache_file, "Destination", logger)
-                    library_cache.__init__(library_cache_file)  # type: ignore[misc]
+                    library_cache = MD5Cache(library_cache_file)
+                    library_repo  = LibraryRepository(library, extension, library_cache)
                     input(f"  {_dim('Press Enter to continue…')}")
                     _clear()
                     _print_settings_header()
@@ -657,7 +909,7 @@ def run_menu(source: str, library: str, report_folder: str,
             continue
 
         if not source or not library:
-            print(f"\n  {_bold_red('[!]')}  Paths not configured — use [3] Settings.\n")
+            print(f"\n  {_bold_red('[!]')}  Paths not configured — use [4] Settings.\n")
             continue
 
         # ---- Submenú Sync ------------------------------------------------
@@ -683,7 +935,6 @@ def run_menu(source: str, library: str, report_folder: str,
                     copy_enabled  = True,
                     copy_alt      = copy_alt,
                 )
-                source_repo._seen_files = set()
                 _clear()
                 _print_header(source, library)
                 break
@@ -701,6 +952,5 @@ def run_menu(source: str, library: str, report_folder: str,
             copy_alt      = False,
         )
 
-        source_repo._seen_files = set()
         _clear()
         _print_header(source, library)

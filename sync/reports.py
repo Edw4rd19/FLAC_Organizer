@@ -16,6 +16,7 @@ from __future__ import annotations
 import csv
 import logging
 import os
+import re
 from datetime import datetime
 from typing import List
 
@@ -36,7 +37,6 @@ class ReportService:
 
     def print_summary(self, results: List[AlbumResult]) -> None:
         """Prints a structured summary grouped by SyncStatus."""
-        import re
 
         new     = [r for r in results if r.status == SyncStatus.NEW]
         alt     = [r for r in results if r.status == SyncStatus.ALT]
@@ -71,7 +71,7 @@ class ReportService:
                 suffix = f"  [{r.disk_suffix}]" if r.disk_suffix else ""
                 print(f"  ~ {short(r.dest_path)}{suffix}")
                 for t in r.alt_tracks:
-                    reason = r.alt_reasons.get(t, "") if hasattr(r, "alt_reasons") else ""
+                    reason = r.alt_reasons.get(t, "")
                     reason_str = f"  ↳  {reason}" if reason else ""
                     print(f"      {t}{reason_str}")
 
@@ -132,7 +132,7 @@ class ReportService:
 
                 elif r.status == SyncStatus.ALT:
                     for track in r.alt_tracks:
-                        reason = r.alt_reasons.get(track, "") if hasattr(r, 'alt_reasons') else ""
+                        reason = r.alt_reasons.get(track, "")
                         writer.writerow(["ALT_TRACK", artist, album, quality, disk, r.dest_path, track, reason, ""])
 
                 elif r.status == SyncStatus.SKIPPED:
