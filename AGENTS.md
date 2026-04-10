@@ -13,14 +13,14 @@ ejecución. Se opera mediante un menú interactivo en terminal con colores ANSI.
 ```
 ├── main.py                  # Entry point puro: lee config y llama a console.run_menu()
 ├── config.py                # Config inmutable (dataclass frozen). Editar aquí las rutas.
-├── test_multi.py            # Script manual para verificar la regex de detección multi-disco
 ├── FLAC_Organizer.py        # Archivo legado (monolítico). NO modificar; referencia histórica.
-└── flac_organizer/
+└── sync/
     ├── models.py            # DataClasses: AudioMetadata, AlbumResult, SyncStatus (Enum)
     ├── cache.py             # MD5Cache persistente en JSON (invalidado por mtime+size)
     ├── repositories.py      # SourceRepository + LibraryRepository + AlbumEntry (todo el I/O aquí)
     ├── service.py           # SyncService — lógica de negocio pura, sin I/O directo
     ├── reports.py           # ReportService — resumen en consola y CSV
+    ├── dedup.py             # DedupService — detecta y elimina carpetas duplicadas en Library
     └── console.py           # Menú interactivo, colores ANSI, progreso tqdm, orquestación
 ```
 
@@ -35,7 +35,9 @@ python main.py
 Se abre un menú interactivo con las opciones:
 - `[1]` **Analyze Source** — escanea y compara sin copiar nada (dry-run)
 - `[2]` **Sync Music Library** — copia álbumes nuevos de Source a Destination
-- `[3]` **Change paths** — sobreescribe Source / Destination en tiempo de ejecución
+- `[3]` **Sync to Qobuz** — compara biblioteca local contra catálogo Qobuz
+- `[4]` **Settings** — rutas y gestión de caché
+- `[5]` **Library Cleanup** — detecta y elimina carpetas duplicadas por fecha en Destination
 - `[0]` **Exit**
 
 > El entorno virtual está en `venv/`. Activar con `.\venv\Scripts\Activate.ps1`.
@@ -50,6 +52,7 @@ Se abre un menú interactivo con las opciones:
 | `cache.py` | Gestionar hashes MD5 en disco | Conocer formatos de audio |
 | `repositories.py` | Todo acceso a archivos (`os`, `shutil`, `mutagen`) | Decidir qué hacer con los datos |
 | `service.py` | Reglas de comparación NEW/ALT/SKIPPED | Llamar `os`, `shutil` directamente |
+| `dedup.py` | Detectar/eliminar duplicados por formato de fecha | Conocer formatos de audio, UI |
 | `reports.py` | Formatear y guardar resultados | Modificar archivos de la biblioteca |
 | `console.py` | Menú, colores, progreso tqdm, orquestación del pipeline | Lógica de negocio, I/O de audio |
 | `main.py` | Leer config e invocar `console.run_menu()` | Cualquier otra lógica |
@@ -160,6 +163,35 @@ tqdm       # barra de progreso en console.py
 2. Implementar nuevo método en `SourceRepository` o subclasificar
 3. El `SyncService` no requiere cambios si el repositorio respeta la interfaz
 
+### DedupService — detección de duplicados por formato de fecha
+
+`DedupService` (en `sync/dedup.py`) detecta carpetas que representan el mismo álbum con dos
+formatos de fecha distintos y propone eliminar las que usan fecha completa.
+
+**Patrón detectado:**
+```
+2005-09-06 - A Bigger Bang [24bit-44.1kHz]   ← fecha completa  → SE ELIMINA
+2005       - A Bigger Bang [24bit-44.1kHz]   ← solo año        → SE CONSERVA
+```
+
+**Algoritmo de comparación:** se genera un slug `(year, normalized_title)` por carpeta:
+- Se elimina el quality tag `[Xbit-YkHz]`
+- La fecha `YYYY-MM-DD` o `YYYY-MM` se reduce a `YYYY`
+- El título se normaliza a minúsculas para comparar sin dependencia de capitalización
+
+**Modelos propios (en `dedup.py`, no en `models.py`):**
+- `DuplicatePair(artist, album_title, full_date_folder, year_only_folder)`
+- `DedupResult(pairs_found, pairs_deleted, errors)`
+
+**Flujo de uso desde `console.py`:**
+1. `DedupService(library).find_duplicates()` → lista de `DuplicatePair` (solo lectura)
+2. Mostrar al usuario los pares con `[✗]` (a eliminar) y `[✓]` (a conservar)
+3. Pedir confirmación `[Y]` antes de borrar
+4. `service.delete_full_date_folders(pairs)` → `DedupResult`
+
+`delete_full_date_folders()` es **idempotente**: omite carpetas que ya no existen.
+La operación **no se puede deshacer** — el menú advierte al usuario explícitamente.
+
 ## Consideraciones conocidas (del historial de errores reales)
 - `albumartist` puede contener múltiples artistas separados por comas → son válidos como nombre de carpeta
 - Algunos álbumes tienen subdirectorios `CD1/`, `Disc 1/` → `collect_album_paths()` los detecta como álbumes independientes
@@ -168,3 +200,4 @@ tqdm       # barra de progreso en console.py
 - Si `mutagen.File()` devuelve `None` o lanza excepción, el álbum se registra como `SyncStatus.ERROR` y el proceso continúa
 - El caché MD5 se escribe atómicamente (`os.replace`) para evitar corrupción en interrupciones (Ctrl+C); ambos `cache.save()` están en un bloque `finally` en `console.py`
 - El `StreamHandler` de logging fue eliminado intencionalmente — todo output a consola pasa por `tqdm.write()` para no romper la barra de progreso
+- `DedupService.find_duplicates()` solo escanea el primer nivel de carpetas bajo cada artista — no es recursivo más allá de `Library/Artist/Album/`

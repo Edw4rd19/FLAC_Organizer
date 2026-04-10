@@ -26,6 +26,7 @@ import sys
 from tqdm import tqdm
 
 from .cache import MD5Cache
+from .dedup import DedupService, DuplicatePair, DedupResult, BadNameEntry, ArtistFixService
 from .models import SyncStatus, AlbumResult
 from .reports import ReportService
 from .repositories import LibraryRepository, SourceRepository
@@ -215,6 +216,7 @@ def _print_header(source: str, destination: str, highlight: int = 0) -> None:
     _opt(2, "[2]", "Sync to Destination", "— copy new albums to Destination")
     _opt(3, "[3]", "Sync to Qobuz",       "— compare library vs Qobuz catalog")
     _opt(4, "[4]", "Settings",            "— paths, cache management")
+    _opt(5, "[5]", "Library Cleanup",     "— find & remove full-date duplicates")
     _opt_row("[0]", _dim, "Exit", _dim,   "")
     print(_bold_cyan("╚" + "═" * W + "╝"))
 
@@ -239,6 +241,13 @@ _QOBUZ_MENU        = object()
 _QOBUZ_ALL_LIBRARY = object()
 _QOBUZ_FROM_FILE   = object()
 _QOBUZ_FROM_ARTIST = object()
+
+# Library cleanup
+_LIBRARY_CLEANUP  = object()
+_CLEANUP_DEDUP    = object()
+_CLEANUP_BADNAMES = object()
+_CLEANUP_DATEFIX  = object()
+_CLEANUP_ARTIST   = object()
 
 
 def _print_settings_header(highlight: int = 0) -> None:
@@ -551,7 +560,7 @@ def _ask_mode(source: str, destination: str) -> "bool | object | None":
     print()
     choice = input(f"  {_bold('›')} ").strip()
 
-    if choice in ("0", "1", "2", "3", "4"):
+    if choice in ("0", "1", "2", "3", "4", "5"):
         n = int(choice)
         if n > 0:
             _clear()
@@ -561,8 +570,9 @@ def _ask_mode(source: str, destination: str) -> "bool | object | None":
         if choice == "2": return _SYNC_MENU
         if choice == "3": return _QOBUZ_MENU
         if choice == "4": return _SETTINGS
+        if choice == "5": return _LIBRARY_CLEANUP
 
-    print(f"\n  {_bold_red('[!]')}  Invalid option — enter 0, 1, 2, 3 or 4.")
+    print(f"\n  {_bold_red('[!]')}  Invalid option — enter 0–5.")
     return _ask_mode(source, destination)
 
 
@@ -761,6 +771,487 @@ def _show_results_screen(results: list, reporter: ReportService, csv_path: str) 
 
 
 # ---------------------------------------------------------------------------
+# Library Cleanup submenu
+# ---------------------------------------------------------------------------
+
+def _print_cleanup_header(highlight: int = 0) -> None:
+    title = "LIBRARY  CLEANUP"
+
+    def _opt(n: int, key: str, label: str, desc: str) -> None:
+        if n == highlight:
+            _opt_row(key, _bold_green, label, _bold_green, desc)
+        else:
+            _opt_row(key, _white, label, _white, desc)
+
+    print()
+    print(_bold_cyan("╔" + "═" * W + "╗"))
+    pad_l = (W - len(title)) // 2
+    pad_r = W - len(title) - pad_l
+    print(_bold_cyan("║") + " " * pad_l + _bold_cyan(title) + " " * pad_r + _bold_cyan("║"))
+    print(_bold_cyan("╠" + "═" * W + "╣"))
+    _opt(1, "[1]", "Date duplicates",  "— find YYYY-MM-DD / YYYY same-quality pairs")
+    _opt(2, "[2]", "Malformed names",  "— find folders with unexpected naming")
+    _opt(3, "[3]", "Fix date format",  "— rename YYYY-MM-DD folders to YYYY")
+    _opt(4, "[4]", "Fix artist names", "— fix multi-artist folders with Python list format")
+    _opt_row("[0]", _dim, "Back", _dim, "")
+    print(_bold_cyan("╚" + "═" * W + "╝"))
+
+
+def _ask_cleanup_mode() -> object:
+    print()
+    choice = input(f"  {_bold('›')} ").strip()
+    if choice == "0":
+        return _BACK
+    if choice in ("1", "2", "3", "4"):
+        n = int(choice)
+        _clear()
+        _print_cleanup_header(highlight=n)
+        if choice == "1": return _CLEANUP_DEDUP
+        if choice == "2": return _CLEANUP_BADNAMES
+        if choice == "3": return _CLEANUP_DATEFIX
+        if choice == "4": return _CLEANUP_ARTIST
+    print(f"\n  {_bold_red('[!]')}  Invalid option — enter 0–4.")
+    return _ask_cleanup_mode()
+
+
+# ---------------------------------------------------------------------------
+# Library Cleanup pipeline — Date duplicates
+# ---------------------------------------------------------------------------
+
+def _run_dedup_pipeline(library: str) -> None:
+    """
+    Flujo completo de limpieza de duplicados por fecha:
+
+    1. Escanea Library buscando pares  YYYY-MM-DD … ↔ YYYY …
+    2. Muestra la lista con confirmación individual o global
+    3. Borra las carpetas con fecha completa tras confirmar
+    """
+    logger = logging.getLogger(__name__)
+
+    if not library:
+        print(f"\n  {_bold_red('[!]')}  Destination not configured — use Settings.\n")
+        input(f"  {_dim('Press Enter to continue…')}")
+        return
+
+    # ---- 1. Escanear ---------------------------------------------------
+    print(f"\n  {_dim('Scanning for duplicates…')}")
+    service = DedupService(library)
+    pairs   = service.find_duplicates()
+
+    if not pairs:
+        print()
+        print(_bold_cyan("╔" + "═" * W + "╗"))
+        title = "LIBRARY  CLEANUP"
+        pad_l = (W - len(title)) // 2
+        pad_r = W - len(title) - pad_l
+        print(_bold_cyan("║") + " " * pad_l + _bold_cyan(title) + " " * pad_r + _bold_cyan("║"))
+        print(_bold_cyan("╠" + "═" * W + "╣"))
+        _inner(f"  {_bold_green('[✓]')}  No duplicates found — library is clean.")
+        print(_bold_cyan("╚" + "═" * W + "╝"))
+        print()
+        input(f"  {_dim('Press Enter to return to menu…')}")
+        return
+
+    # ---- 2. Mostrar pares detectados -----------------------------------
+    print()
+    print(_bold_cyan("╔" + "═" * W + "╗"))
+    title = "LIBRARY  CLEANUP"
+    pad_l = (W - len(title)) // 2
+    pad_r = W - len(title) - pad_l
+    print(_bold_cyan("║") + " " * pad_l + _bold_cyan(title) + " " * pad_r + _bold_cyan("║"))
+    print(_bold_cyan("╠" + "═" * W + "╣"))
+    _inner(_dim(f"  Found {len(pairs)} duplicate pair(s).  Folders to DELETE are marked [✗]."))
+    _inner(_dim(f"  Folders to KEEP are marked [✓]."))
+    print(_bold_cyan("╠" + "═" * W + "╣"))
+
+    for i, pair in enumerate(pairs, 1):
+        idx_str = _dim(f"  {i:>3}.")
+        artist  = _white(pair.artist[:28].ljust(28))
+        _inner(f"{idx_str}  {artist}")
+        fd_name = os.path.basename(pair.full_date_folder)
+        yd_name = os.path.basename(pair.year_only_folder)
+        _inner(f"       {_bold_red('[✗]')}  {_dim(_short(fd_name, W - 12))}")
+        _inner(f"       {_bold_green('[✓]')}  {_dim(_short(yd_name, W - 12))}")
+        if i < len(pairs):
+            _inner_div()
+
+    print(_bold_cyan("╠" + "═" * W + "╣"))
+    _inner(_dim("  This operation cannot be undone."))
+    _inner_div()
+    _inner(f"  {_white('[Y]')}  {_dim('— Delete ALL full-date folders listed above')}")
+    _inner(f"  {_dim('[N / Enter]  — Cancel, nothing will be deleted')}")
+    print(_bold_cyan("╚" + "═" * W + "╝"))
+    print()
+
+    confirm = input(f"  {_bold('›')} ").strip().lower()
+    if confirm != "y":
+        print(f"\n  {_dim('[—]')}  Cancelled — no files were deleted.\n")
+        input(f"  {_dim('Press Enter to return to menu…')}")
+        return
+
+    # ---- 3. Eliminar ---------------------------------------------------
+    print(f"\n  {_dim('Deleting…')}")
+    result = service.delete_full_date_folders(pairs)
+
+    # ---- 4. Resumen ----------------------------------------------------
+    print()
+    print(_bold_cyan("╔" + "═" * W + "╗"))
+    title2 = "CLEANUP  COMPLETE"
+    pad_l2 = (W - len(title2)) // 2
+    pad_r2 = W - len(title2) - pad_l2
+    print(_bold_cyan("║") + " " * pad_l2 + _bold_cyan(title2) + " " * pad_r2 + _bold_cyan("║"))
+    print(_bold_cyan("╠" + "═" * W + "╣"))
+    _inner(_dim("  Pairs found    :  ") + _bold(str(result.pairs_found)))
+    _inner(_dim("  Folders deleted:  ") + _bold_green(str(result.pairs_deleted)))
+    if result.errors:
+        _inner_div()
+        _inner(_bold_red(f"  Errors ({len(result.errors)}):"))
+        for err in result.errors[:5]:   # máximo 5 en pantalla
+            _inner(f"    {_dim(_short(err, W - 6))}")
+        if len(result.errors) > 5:
+            _inner(_dim(f"    … and {len(result.errors) - 5} more — see log for details"))
+    print(_bold_cyan("╚" + "═" * W + "╝"))
+    print()
+
+    logger.info(
+        "Dedup complete — %d deleted, %d errors",
+        result.pairs_deleted, len(result.errors),
+    )
+    input(f"  {_dim('Press Enter to return to menu…')}")
+
+
+# ---------------------------------------------------------------------------
+# Library Cleanup pipeline — Malformed names
+# ---------------------------------------------------------------------------
+
+def _run_badnames_pipeline(library: str) -> None:
+    """
+    Escanea todas las carpetas de álbum en Library y reporta las que no siguen
+    la nomenclatura 'YYYY - Title [Xbit-Y.YkHz]'.
+
+    Solo reporta — NO borra ni renombra nada (el usuario debe corregir manualmente
+    o via sync, ya que el nombre correcto depende de los metadatos del audio).
+    """
+    logger = logging.getLogger(__name__)
+
+    if not library:
+        print(f"\n  {_bold_red('[!]')}  Destination not configured — use Settings.\n")
+        input(f"  {_dim('Press Enter to continue…')}")
+        return
+
+    print(f"\n  {_dim('Scanning for malformed folder names…')}")
+    service            = DedupService(library)
+    bad, total_scanned = service.find_bad_names()
+
+    print()
+    print(_bold_cyan("╔" + "═" * W + "╗"))
+    title = "MALFORMED  NAMES"
+    pad_l = (W - len(title)) // 2
+    pad_r = W - len(title) - pad_l
+    print(_bold_cyan("║") + " " * pad_l + _bold_cyan(title) + " " * pad_r + _bold_cyan("║"))
+    print(_bold_cyan("╠" + "═" * W + "╣"))
+    _inner(_dim(f"  Scanned  :  ") + _bold(str(total_scanned)) + _dim("  album folder(s)"))
+    _inner(_dim(f"  Problems :  ") + (_bold_yellow(str(len(bad))) if bad else _bold_green("0")))
+    print(_bold_cyan("╠" + "═" * W + "╣"))
+
+    if not bad:
+        _inner(f"  {_bold_green('[✓]')}  All folder names follow the expected format.")
+        print(_bold_cyan("╚" + "═" * W + "╝"))
+        print()
+        input(f"  {_dim('Press Enter to return to menu…')}")
+        return
+
+    # Mostrar lista de problemas (paginada si son muchos)
+    PAGE = 20
+    for i, entry in enumerate(bad, 1):
+        folder_name = os.path.basename(entry.folder)
+        artist_str  = _dim(entry.artist[:22].ljust(22))
+        _inner(f"  {_dim(f'{i:>3}.')}  {artist_str}  {_bold_yellow('⚠')}")
+        _inner(f"        {_dim(_short(folder_name, W - 10))}")
+        _inner(f"        {_dim('↳ ')}{_yellow(entry.reason)}")
+        if i < len(bad):
+            _inner_div()
+        if i % PAGE == 0 and i < len(bad):
+            print(_bold_cyan("╠" + "═" * W + "╣"))
+            _inner(f"  {_dim(f'Showing {i}/{len(bad)} — press Enter for more, [Q] to stop')}")
+            print(_bold_cyan("╚" + "═" * W + "╝"))
+            print()
+            key = input(f"  {_bold('›')} ").strip().lower()
+            if key == "q":
+                break
+            print()
+            print(_bold_cyan("╔" + "═" * W + "╗"))
+            print(_bold_cyan("║") + " " * pad_l + _bold_cyan(title) + " " * pad_r + _bold_cyan("║"))
+            print(_bold_cyan("╠" + "═" * W + "╣"))
+
+    print(_bold_cyan("╠" + "═" * W + "╣"))
+
+    fixable_count = sum(1 for e in bad if e.is_fixable)
+    _inner(_dim("  This report is read-only — no files were modified."))
+    if fixable_count:
+        _inner(_dim(f"  {fixable_count} issue(s) with full-date format — use [3] Fix date format to correct."))
+    else:
+        _inner(_dim("  To fix: rename folders manually or re-sync from Source."))
+    print(_bold_cyan("╚" + "═" * W + "╝"))
+    print()
+
+    logger.info("Bad names scan: %d/%d malformed (%d fixable)",
+                len(bad), total_scanned, fixable_count)
+    input(f"  {_dim('Press Enter to return to menu…')}")
+
+
+# ---------------------------------------------------------------------------
+# Library Cleanup pipeline — Fix date format
+# ---------------------------------------------------------------------------
+
+def _run_datefix_pipeline(library: str) -> None:
+    """
+    Flujo de corrección de formato de fecha en nombres de carpeta:
+
+    1. Escanea Library buscando carpetas  YYYY-MM-DD - Title [...]
+    2. Muestra la lista de renombramientos propuestos (ANTES → DESPUÉS)
+    3. Pide confirmación [Y] antes de tocar nada
+    4. Ejecuta los renames y muestra resumen
+
+    Si el destino ya existe la carpeta se omite (no sobreescribe).
+    """
+    logger = logging.getLogger(__name__)
+
+    if not library:
+        print(f"\n  {_bold_red('[!]')}  Destination not configured — use Settings.\n")
+        input(f"  {_dim('Press Enter to continue…')}")
+        return
+
+    # ---- 1. Escanear ---------------------------------------------------
+    print(f"\n  {_dim('Scanning for full-date folder names…')}")
+    service = DedupService(library)
+    issues  = service.find_date_format_issues()
+
+    # ---- 2. Sin resultados ---------------------------------------------
+    if not issues:
+        print()
+        print(_bold_cyan("╔" + "═" * W + "╗"))
+        title = "FIX  DATE  FORMAT"
+        pad_l = (W - len(title)) // 2
+        pad_r = W - len(title) - pad_l
+        print(_bold_cyan("║") + " " * pad_l + _bold_cyan(title) + " " * pad_r + _bold_cyan("║"))
+        print(_bold_cyan("╠" + "═" * W + "╣"))
+        _inner(f"  {_bold_green('[✓]')}  No full-date folders found — nothing to fix.")
+        print(_bold_cyan("╚" + "═" * W + "╝"))
+        print()
+        input(f"  {_dim('Press Enter to return to menu…')}")
+        return
+
+    # ---- 3. Mostrar lista de cambios propuestos ------------------------
+    print()
+    print(_bold_cyan("╔" + "═" * W + "╗"))
+    title = "FIX  DATE  FORMAT"
+    pad_l = (W - len(title)) // 2
+    pad_r = W - len(title) - pad_l
+    print(_bold_cyan("║") + " " * pad_l + _bold_cyan(title) + " " * pad_r + _bold_cyan("║"))
+    print(_bold_cyan("╠" + "═" * W + "╣"))
+    _inner(_dim(f"  Found {len(issues)} folder(s) with full-date format."))
+    _inner(_dim(  "  Proposed renames (original → corrected):"))
+    print(_bold_cyan("╠" + "═" * W + "╣"))
+
+    PAGE = 15
+    for i, entry in enumerate(issues, 1):
+        old_name = os.path.basename(entry.folder_path)
+        artist_str = _dim(f"  {i:>3}.  ") + _white(entry.artist[:24].ljust(24))
+        _inner(artist_str)
+        # Mostrar solo la parte de fecha cambiada en rojo/verde para claridad
+        _inner(f"        {_bold_red('✗')}  {_dim(_short(old_name, W - 10))}")
+        _inner(f"        {_bold_green('✓')}  {_dim(_short(entry.new_name, W - 10))}")
+        if i < len(issues):
+            _inner_div()
+
+        # Paginación
+        if i % PAGE == 0 and i < len(issues):
+            print(_bold_cyan("╠" + "═" * W + "╣"))
+            _inner(f"  {_dim(f'Showing {i}/{len(issues)} — press Enter for more, [Q] to stop')}")
+            print(_bold_cyan("╚" + "═" * W + "╝"))
+            print()
+            key = input(f"  {_bold('›')} ").strip().lower()
+            if key == "q":
+                # Mostrar solo el resumen sin continuar la lista
+                issues = issues[:i]  # limitar a lo ya mostrado si el usuario sale
+                break
+            print()
+            print(_bold_cyan("╔" + "═" * W + "╗"))
+            print(_bold_cyan("║") + " " * pad_l + _bold_cyan(title) + " " * pad_r + _bold_cyan("║"))
+            print(_bold_cyan("╠" + "═" * W + "╣"))
+
+    print(_bold_cyan("╠" + "═" * W + "╣"))
+    _inner(_dim("  ⚠  Folders will be renamed in place.  This cannot be undone."))
+    _inner(_dim("     If a destination name already exists, that folder is skipped."))
+    _inner_div()
+    _inner(f"  {_white('[Y]')}  {_dim('— Rename ALL folders listed above')}")
+    _inner(f"  {_dim('[N / Enter]  — Cancel, nothing will be changed')}")
+    print(_bold_cyan("╚" + "═" * W + "╝"))
+    print()
+
+    confirm = input(f"  {_bold('›')} ").strip().lower()
+    if confirm != "y":
+        print(f"\n  {_dim('[—]')}  Cancelled — no folders were renamed.\n")
+        input(f"  {_dim('Press Enter to return to menu…')}")
+        return
+
+    # ---- 4. Ejecutar renames -------------------------------------------
+    print(f"\n  {_dim('Renaming…')}")
+    result = service.rename_to_year_only(issues)
+
+    # ---- 5. Resumen ----------------------------------------------------
+    print()
+    print(_bold_cyan("╔" + "═" * W + "╗"))
+    title2 = "FIX  COMPLETE"
+    pad_l2 = (W - len(title2)) // 2
+    pad_r2 = W - len(title2) - pad_l2
+    print(_bold_cyan("║") + " " * pad_l2 + _bold_cyan(title2) + " " * pad_r2 + _bold_cyan("║"))
+    print(_bold_cyan("╠" + "═" * W + "╣"))
+    _inner(_dim("  Candidates found  :  ") + _bold(str(result.total_found)))
+    _inner(_dim("  Renamed           :  ") + _bold_green(str(result.renamed)))
+    if result.skipped:
+        _inner(_dim("  Skipped (conflict):  ") + _bold_yellow(str(result.skipped)))
+    if result.errors:
+        _inner_div()
+        _inner(_bold_red(f"  Errors ({len(result.errors)}):"))
+        for err in result.errors[:5]:
+            _inner(f"    {_dim(_short(err, W - 6))}")
+        if len(result.errors) > 5:
+            _inner(_dim(f"    … and {len(result.errors) - 5} more — see log"))
+    print(_bold_cyan("╚" + "═" * W + "╝"))
+    print()
+
+    logger.info(
+        "DateFix complete — %d renamed, %d skipped, %d errors",
+        result.renamed, result.skipped, len(result.errors),
+    )
+    input(f"  {_dim('Press Enter to return to menu…')}")
+
+
+# ---------------------------------------------------------------------------
+# Library Cleanup pipeline — Fix artist names
+# ---------------------------------------------------------------------------
+
+def _run_artistfix_pipeline(library: str) -> None:
+    """
+    Detecta carpetas de artista cuyo nombre es una lista Python serializada
+    (ej. "Eurythmics', 'Annie Lennox', 'Dave Stewart") y las renombra al
+    formato limpio ("Eurythmics, Annie Lennox, Dave Stewart").
+
+    Flujo:
+    1. Escanea el primer nivel de Library
+    2. Muestra los cambios propuestos (ANTES → DESPUÉS)
+    3. Pide confirmación [Y]
+    4. Ejecuta los renames y muestra resumen
+    """
+    logger = logging.getLogger(__name__)
+
+    if not library:
+        print(f"\n  {_bold_red('[!]')}  Destination not configured — use Settings.\n")
+        input(f"  {_dim('Press Enter to continue…')}")
+        return
+
+    # ---- 1. Escanear ---------------------------------------------------
+    print(f"\n  {_dim('Scanning for malformed artist folder names…')}")
+    service = ArtistFixService(library)
+    issues  = service.find_artist_name_issues()
+
+    title = "FIX  ARTIST  NAMES"
+    pad_l = (W - len(title)) // 2
+    pad_r = W - len(title) - pad_l
+
+    # ---- 2. Sin resultados ---------------------------------------------
+    if not issues:
+        print()
+        print(_bold_cyan("╔" + "═" * W + "╗"))
+        print(_bold_cyan("║") + " " * pad_l + _bold_cyan(title) + " " * pad_r + _bold_cyan("║"))
+        print(_bold_cyan("╠" + "═" * W + "╣"))
+        _inner(f"  {_bold_green('[✓]')}  No malformed artist folder names found.")
+        print(_bold_cyan("╚" + "═" * W + "╝"))
+        print()
+        input(f"  {_dim('Press Enter to return to menu…')}")
+        return
+
+    # ---- 3. Mostrar cambios propuestos ---------------------------------
+    print()
+    print(_bold_cyan("╔" + "═" * W + "╗"))
+    print(_bold_cyan("║") + " " * pad_l + _bold_cyan(title) + " " * pad_r + _bold_cyan("║"))
+    print(_bold_cyan("╠" + "═" * W + "╣"))
+    _inner(_dim(f"  Found {len(issues)} artist folder(s) with Python list format."))
+    _inner(_dim(  "  Proposed renames (original → corrected):"))
+    print(_bold_cyan("╠" + "═" * W + "╣"))
+
+    PAGE = 15
+    for i, entry in enumerate(issues, 1):
+        old_name = os.path.basename(entry.folder_path)
+        _inner(f"  {_dim(f'{i:>3}.')}")
+        _inner(f"    {_bold_red('✗')}  {_dim(_short(old_name,        W - 8))}")
+        _inner(f"    {_bold_green('✓')}  {_white(_short(entry.new_name, W - 8))}")
+        if i < len(issues):
+            _inner_div()
+
+        if i % PAGE == 0 and i < len(issues):
+            print(_bold_cyan("╠" + "═" * W + "╣"))
+            _inner(_dim(f"  Showing {i}/{len(issues)} — press Enter for more, [Q] to stop"))
+            print(_bold_cyan("╚" + "═" * W + "╝"))
+            print()
+            key = input(f"  {_bold('›')} ").strip().lower()
+            if key == "q":
+                issues = issues[:i]
+                break
+            print()
+            print(_bold_cyan("╔" + "═" * W + "╗"))
+            print(_bold_cyan("║") + " " * pad_l + _bold_cyan(title) + " " * pad_r + _bold_cyan("║"))
+            print(_bold_cyan("╠" + "═" * W + "╣"))
+
+    print(_bold_cyan("╠" + "═" * W + "╣"))
+    _inner(_dim("  ⚠  Folders will be renamed in place.  This cannot be undone."))
+    _inner(_dim("     If a destination name already exists, that folder is skipped."))
+    _inner_div()
+    _inner(f"  {_white('[Y]')}  {_dim('— Rename ALL folders listed above')}")
+    _inner(f"  {_dim('[N / Enter]  — Cancel, nothing will be changed')}")
+    print(_bold_cyan("╚" + "═" * W + "╝"))
+    print()
+
+    confirm = input(f"  {_bold('›')} ").strip().lower()
+    if confirm != "y":
+        print(f"\n  {_dim('[—]')}  Cancelled — no folders were renamed.\n")
+        input(f"  {_dim('Press Enter to return to menu…')}")
+        return
+
+    # ---- 4. Ejecutar renames -------------------------------------------
+    print(f"\n  {_dim('Renaming…')}")
+    result = service.rename_artist_folders(issues)
+
+    # ---- 5. Resumen ----------------------------------------------------
+    print()
+    print(_bold_cyan("╔" + "═" * W + "╗"))
+    title2 = "FIX  COMPLETE"
+    pad_l2 = (W - len(title2)) // 2
+    pad_r2 = W - len(title2) - pad_l2
+    print(_bold_cyan("║") + " " * pad_l2 + _bold_cyan(title2) + " " * pad_r2 + _bold_cyan("║"))
+    print(_bold_cyan("╠" + "═" * W + "╣"))
+    _inner(_dim("  Candidates found  :  ") + _bold(str(result.total_found)))
+    _inner(_dim("  Renamed           :  ") + _bold_green(str(result.renamed)))
+    if result.skipped:
+        _inner(_dim("  Skipped (conflict):  ") + _bold_yellow(str(result.skipped)))
+    if result.errors:
+        _inner_div()
+        _inner(_bold_red(f"  Errors ({len(result.errors)}):"))
+        for err in result.errors[:5]:
+            _inner(f"    {_dim(_short(err, W - 6))}")
+        if len(result.errors) > 5:
+            _inner(_dim(f"    … and {len(result.errors) - 5} more — see log"))
+    print(_bold_cyan("╚" + "═" * W + "╝"))
+    print()
+
+    logger.info("ArtistFix complete — %d renamed, %d skipped, %d errors",
+                result.renamed, result.skipped, len(result.errors))
+    input(f"  {_dim('Press Enter to return to menu…')}")
+
+
+# ---------------------------------------------------------------------------
 # Entry point
 # ---------------------------------------------------------------------------
 
@@ -938,6 +1429,43 @@ def run_menu(source: str, library: str, report_folder: str,
                 _clear()
                 _print_header(source, library)
                 break
+
+            continue
+
+        # ---- Library Cleanup --------------------------------------------
+        if choice is _LIBRARY_CLEANUP:
+            while True:
+                _print_cleanup_header()
+                action = _ask_cleanup_mode()
+
+                if action is _BACK:
+                    _clear()
+                    _print_header(source, library)
+                    break
+
+                elif action is _CLEANUP_DEDUP:
+                    _run_dedup_pipeline(library)
+                    _clear()
+                    _print_header(source, library)
+                    break
+
+                elif action is _CLEANUP_BADNAMES:
+                    _run_badnames_pipeline(library)
+                    _clear()
+                    _print_header(source, library)
+                    break
+
+                elif action is _CLEANUP_DATEFIX:
+                    _run_datefix_pipeline(library)
+                    _clear()
+                    _print_header(source, library)
+                    break
+
+                elif action is _CLEANUP_ARTIST:
+                    _run_artistfix_pipeline(library)
+                    _clear()
+                    _print_header(source, library)
+                    break
 
             continue
 
