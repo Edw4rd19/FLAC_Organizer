@@ -1,5 +1,5 @@
 """
-auditor.py — Auditoría de calidad de la carpeta Source antes de sincronizar.
+auditor.py — Auditoría de calidad de carpetas de audio antes de sincronizar.
 
 Detecta dos tipos de problemas comunes en descargas de música:
 
@@ -24,66 +24,118 @@ from __future__ import annotations
 
 import logging
 import os
-from typing import List
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from typing import Callable, List, Optional, Protocol, runtime_checkable
 
 import mutagen
 
-from .models import AlbumWarning, WarningType
-from .repositories import AlbumEntry, SourceRepository
+from .models import AlbumWarning, AudioMetadata, WarningType
+from .repositories import AlbumEntry
 
 logger = logging.getLogger(__name__)
+
+_AUDIT_WORKERS = 8   # hilos para leer duraciones en paralelo
+
+
+# ---------------------------------------------------------------------------
+# Protocol — desacopla el auditor del tipo concreto de repositorio
+# ---------------------------------------------------------------------------
+
+@runtime_checkable
+class _HasListFlac(Protocol):
+    """Cualquier repo que exponga list_flac_files() es compatible con el auditor."""
+    def list_flac_files(self, folder: str) -> List[str]: ...
 
 
 class SourceAuditor:
     """
-    Analiza cada AlbumEntry del Source en busca de señales de descarga defectuosa.
+    Analiza AlbumEntry en busca de señales de descarga defectuosa.
+    Acepta SourceRepository o LibraryRepository — cualquiera que implemente
+    list_flac_files().
+
+    Optimizaciones de rendimiento
+    -----------------------------
+    - audit_album() acepta `metadata` opcional: si se pasa, evita releer
+      el primer FLAC del álbum (ya leído por SyncService en el mismo loop).
+    - _count_short_tracks() lee duraciones en paralelo con ThreadPoolExecutor.
+    - Early exit: deja de leer en cuanto supera el short_track_ratio.
 
     Parámetros
     ----------
-    source_repo      : repositorio ya construido (reutiliza su ext y listado)
-    min_tracks       : mínimo de pistas para no generar FEW_TRACKS (default 3)
+    repo             : SourceRepository o LibraryRepository
+    min_tracks       : mínimo de pistas para FEW_TRACKS (default 3)
     min_duration_sec : duración mínima de pista en segundos (default 60)
     short_track_ratio: fracción máxima de pistas cortas permitida (default 0.33)
     """
 
     def __init__(
         self,
-        source_repo:       SourceRepository,
+        repo:              _HasListFlac,
         min_tracks:        int   = 3,
         min_duration_sec:  int   = 60,
         short_track_ratio: float = 0.33,
     ) -> None:
-        self._repo             = source_repo
-        self._min_tracks       = min_tracks
-        self._min_duration_sec = min_duration_sec
+        self._repo              = repo
+        self._min_tracks        = min_tracks
+        self._min_duration_sec  = min_duration_sec
         self._short_track_ratio = short_track_ratio
 
     # ------------------------------------------------------------------
     # API pública
     # ------------------------------------------------------------------
 
-    def audit(self, entries: List[AlbumEntry]) -> List[AlbumWarning]:
+    def audit(
+        self,
+        entries:     List[AlbumEntry],
+        on_progress: Optional[Callable[[], None]] = None,
+    ) -> List[AlbumWarning]:
         """
         Recorre todos los AlbumEntry y devuelve una lista de AlbumWarning.
         Un mismo álbum puede generar hasta dos warnings (FEW_TRACKS + SHORT_TRACKS).
-        El orden de salida es: primero FEW_TRACKS, luego SHORT_TRACKS.
+
+        on_progress: callable opcional invocado tras procesar cada álbum.
         """
         warnings: List[AlbumWarning] = []
         for entry in entries:
-            warnings.extend(self._audit_album(entry))
+            warnings.extend(self.audit_album(entry))
+            if on_progress:
+                on_progress()
         return warnings
+
+    def audit_album(
+        self,
+        entry:    AlbumEntry,
+        metadata: Optional[AudioMetadata] = None,
+    ) -> List[AlbumWarning]:
+        """
+        Audita un único AlbumEntry.
+
+        metadata: si se pasa (p.ej. desde AlbumResult.metadata en el loop
+                  fusionado de console.py) se evita releer el primer FLAC
+                  del álbum para obtener artist/album.
+        """
+        return self._audit_album(entry, metadata)
 
     # ------------------------------------------------------------------
     # Internos
     # ------------------------------------------------------------------
 
-    def _audit_album(self, entry: AlbumEntry) -> List[AlbumWarning]:
+    def _audit_album(
+        self,
+        entry:    AlbumEntry,
+        metadata: Optional[AudioMetadata] = None,
+    ) -> List[AlbumWarning]:
         folder = entry.source_folder
         files  = self._repo.list_flac_files(folder)
         if not files:
             return []
 
-        artist, album = self._read_names(folder, files)
+        # Usar metadata ya disponible o leer solo si es necesario
+        if metadata is not None:
+            artist, album = metadata.artist, metadata.album
+        else:
+            artist, album = self._read_names(folder, files)
+
         result: List[AlbumWarning] = []
 
         # --- FEW_TRACKS -----------------------------------------------
@@ -99,8 +151,8 @@ class SourceAuditor:
                 short_count  = 0,
             ))
 
-        # --- SHORT_TRACKS ---------------------------------------------
-        short_count = self._count_short_tracks(files)
+        # --- SHORT_TRACKS (paralelo + early exit) ---------------------
+        short_count = self._count_short_tracks_parallel(files, track_count)
         if track_count > 0:
             ratio = short_count / track_count
             if ratio > self._short_track_ratio:
@@ -120,29 +172,51 @@ class SourceAuditor:
 
         return result
 
-    def _count_short_tracks(self, files: List[str]) -> int:
-        """Cuenta cuántas pistas duran menos de min_duration_sec segundos."""
-        short = 0
-        for path in files:
+    def _count_short_tracks_parallel(self, files: List[str], track_count: int) -> int:
+        """
+        Cuenta pistas cortas usando ThreadPoolExecutor (I/O bound).
+        Early exit: cancela las tareas pendientes en cuanto el número de
+        pistas cortas ya encontradas supera el ratio — no hace falta leer
+        el álbum completo si ya sabemos el veredicto.
+        """
+        threshold = int(track_count * self._short_track_ratio) + 1
+        short     = 0
+
+        def _read_duration(path: str) -> bool:
+            """Devuelve True si la pista es más corta que min_duration_sec."""
             try:
                 audio = mutagen.File(path)
                 if audio is None:
-                    continue
+                    return False
                 duration = getattr(audio.info, "length", None)
-                if duration is not None and duration < self._min_duration_sec:
-                    short += 1
+                return duration is not None and float(duration) < self._min_duration_sec
             except Exception as exc:
                 logger.debug("Cannot read duration for %s: %s", path, exc)
+                return False
+
+        with ThreadPoolExecutor(max_workers=_AUDIT_WORKERS) as executor:
+            futures = {executor.submit(_read_duration, f): f for f in files}
+            try:
+                for future in as_completed(futures):
+                    if future.result():
+                        short += 1
+                        if short >= threshold:
+                            # Ya superamos el ratio — cancelar el resto
+                            for pending in futures:
+                                pending.cancel()
+                            break
+            except Exception as exc:
+                logger.debug("Parallel duration read error: %s", exc)
+
         return short
 
     def _read_names(self, folder: str, files: List[str]) -> tuple[str, str]:
         """
-        Intenta leer artist/album de la metadata.
-        Fallback: nombre de carpeta para el álbum, carpeta padre para el artista.
+        Fallback: lee artist/album desde metadata del primer FLAC.
+        Solo se llama cuando no se recibe metadata del loop fusionado.
         """
         try:
-            files_sorted = sorted(files)
-            audio = mutagen.File(files_sorted[0])
+            audio = mutagen.File(sorted(files)[0])
             if audio is not None:
                 def _tag(t: str) -> str:
                     v = audio.get(t)
@@ -153,5 +227,3 @@ class SourceAuditor:
         except Exception:
             pass
         return os.path.basename(os.path.dirname(folder)), os.path.basename(folder)
-
-

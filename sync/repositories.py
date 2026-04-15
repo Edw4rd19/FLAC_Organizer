@@ -310,6 +310,54 @@ class LibraryRepository:
     def album_exists(self, dest_path: str) -> bool:
         return os.path.isdir(dest_path)
 
+    def collect_album_paths(self) -> List[AlbumEntry]:
+        """
+        Recorre LIBRARY/Artist/Album/ y devuelve un AlbumEntry por cada
+        carpeta que contenga FLACs. Estructura esperada:
+            Library/Artist/Year - Album [Xbit-YkHz]/track.flac
+        Las subcarpetas ALT/ y Disk N/ se excluyen del conteo (no son álbumes).
+        """
+        entries: List[AlbumEntry] = []
+        if not os.path.isdir(self._library):
+            return entries
+
+        _disk_pattern = re.compile(r'^disk\s*\d+$', re.IGNORECASE)
+        _skip = {"alt"}
+
+        for artist in os.scandir(self._library):
+            if not artist.is_dir():
+                continue
+            for album in os.scandir(artist.path):
+                if not album.is_dir():
+                    continue
+                # Carpeta de álbum directa con FLACs
+                flacs = [
+                    f for f in os.listdir(album.path)
+                    if _is_audio_file(f, self._ext)
+                ]
+                if flacs:
+                    entries.append(AlbumEntry(source_folder=album.path, disk_suffix=""))
+                    continue
+                # Posible multi-disco: buscar subcarpetas Disk N/
+                for sub in os.scandir(album.path):
+                    if not sub.is_dir():
+                        continue
+                    name_lower = sub.name.lower()
+                    if name_lower in _skip:
+                        continue
+                    if _disk_pattern.match(sub.name):
+                        sub_flacs = [
+                            f for f in os.listdir(sub.path)
+                            if _is_audio_file(f, self._ext)
+                        ]
+                        if sub_flacs:
+                            entries.append(AlbumEntry(
+                                source_folder=sub.path,
+                                disk_suffix=sub.name,
+                            ))
+
+        return entries
+
     def list_flac_files(self, folder: str) -> List[str]:
         """Lista FLACs de una carpeta de LIBRARY (excluye subcarpeta ALT/)."""
         try:

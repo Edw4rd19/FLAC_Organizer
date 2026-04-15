@@ -246,6 +246,7 @@ _CLEANUP_DEDUP    = object()
 _CLEANUP_BADNAMES = object()
 _CLEANUP_DATEFIX  = object()
 _CLEANUP_ARTIST   = object()
+_CLEANUP_AUDIT    = object()
 
 
 def _print_settings_header(highlight: int = 0) -> None:
@@ -588,13 +589,12 @@ def _run_external_library_flow(
     """
     logger = logging.getLogger(__name__)
 
-    results, entries = _run_analysis(source_repo, library_repo, source_cache, library_cache)
+    auditor          = SourceAuditor(source_repo, min_tracks, min_duration_sec, short_track_ratio)
+    results, entries, warnings = _run_analysis(
+        source_repo, library_repo, source_cache, library_cache, auditor=auditor
+    )
     if results is None:
         return
-
-    # --- Auditoría de Source -------------------------------------------
-    auditor  = SourceAuditor(source_repo, min_tracks, min_duration_sec, short_track_ratio)
-    warnings = auditor.audit(entries)
 
     csv_path   = reporter.save_csv(results)
     audit_path = reporter.save_audit_csv(warnings) if warnings else None
@@ -616,12 +616,17 @@ def _run_external_library_flow(
 
 
 def _run_analysis(
-    source_repo:   SourceRepository,
-    library_repo:  LibraryRepository,
-    source_cache:  MD5Cache,
-    library_cache: MD5Cache,
-) -> "tuple[list, list] | tuple[None, None]":
-    """Dry-run pipeline. Devuelve (results, entries) o (None, None) si no hay álbumes."""
+    source_repo:       SourceRepository,
+    library_repo:      LibraryRepository,
+    source_cache:      MD5Cache,
+    library_cache:     MD5Cache,
+    auditor:           "SourceAuditor | None" = None,
+) -> "tuple[list, list, list] | tuple[None, None, None]":
+    """
+    Dry-run pipeline fusionado con auditoría de Source.
+    Devuelve (results, entries, warnings) o (None, None, None) si no hay álbumes.
+    Ambas operaciones se ejecutan en el mismo loop con una sola barra de progreso.
+    """
     logger  = logging.getLogger(__name__)
     service = SyncService(source_repo, library_repo)
 
@@ -629,14 +634,15 @@ def _run_analysis(
     if not entries:
         print(f"\n  {_bold_red('[!]')}  No albums found in Source — check the path.\n")
         logger.warning("No albums found in source.")
-        return None, None
+        return None, None, None
 
     multi      = sum(1 for e in entries if e.disk_suffix)
     albums_str = f"{len(entries)} album{'s' if len(entries) != 1 else ''}"
     print(f"\n  {_dim('External library —')}  {_bold_cyan(albums_str)} found\n")
     logger.info("Albums: %d total (%d multi-disc)", len(entries), multi)
 
-    results = []
+    results:  list = []
+    warnings: list = []
     bar_fmt = "  " + _bold_green("Analyzing...") + "  {bar:20}  {n_fmt:>4}/{total_fmt}  {elapsed}"
 
     try:
@@ -648,13 +654,15 @@ def _run_analysis(
             for entry in entries:
                 result = service.process_album(entry, copy_enabled=False)
                 results.append(result)
+                if auditor:
+                    warnings.extend(auditor.audit_album(entry, metadata=result.metadata))
                 bar.update(1)
     finally:
         source_cache.save_compact(source_repo.get_all_seen_files())
         library_cache.save()
         source_repo.reset_seen_files()
 
-    return results, entries
+    return results, entries, warnings
 
 
 def _show_analysis_results(
@@ -689,37 +697,29 @@ def _show_analysis_results(
         _inner(_dim("  Source      :  ") + _white(_short(source_repo._source, W - 20)))
         _inner(_dim("  Destination :  ") + _white(_short(library_repo._library, W - 20)))
         print(_bold_cyan("╠" + "═" * W + "╣"))
-        _inner(_dim("  Total processed  :  ") + _bold(str(total)))
-        _inner_div()
+        # --- Conteos ---
         _inner("  " + _bold_green("[ NEW ]") + f"  {len(new_r):>4}  " + _dim("album(s) not in Destination"))
-        _inner("  " + _bold_yellow("[ ALT ]") + f"  {len(alt_r):>4}  " + _dim("album(s) with differing tracks"))
         _inner("  " + _dim(f"[ --- ]  {len(skipped):>4}  album(s) already in sync"))
+        if alt_r:
+            _inner("  " + _bold_yellow("[ ALT ]") + f"  {len(alt_r):>4}  " + _dim("album(s) with differing tracks"))
         if err_r:
             _inner("  " + _bold_red("[ ERR ]") + f"  {len(err_r):>4}  " + _dim("error(s) — check the log"))
-        # --- Warnings section ---
-        if warnings:
-            _inner_div()
-            _inner("  " + _bold_yellow("[ WARN ]") + f"  {len(warnings):>3}  " + _dim("source issue(s) detected"))
-            if few_r:
-                _inner("  " + _dim(f"  ↳  {len(few_r):>2}  incomplete album(s)  (few tracks)"))
-                for w in few_r:
-                    _inner(_dim(f"       {_short(w.artist + ' — ' + w.album, W - 10)}  {w.detail}"))
-            if short_r:
-                _inner("  " + _dim(f"  ↳  {len(short_r):>2}  corrupted album(s)  (short tracks / expired token)"))
-                for w in short_r:
-                    _inner(_dim(f"       {_short(w.artist + ' — ' + w.album, W - 10)}  {w.detail}"))
+        if few_r:
+            _inner("  " + _bold_yellow("[ WRN ]") + f"  {len(few_r):>4}  " + _dim("incomplete album(s)  (few tracks)"))
+        if short_r:
+            _inner("  " + _bold_yellow("[ WRN ]") + f"  {len(short_r):>4}  " + _dim("corrupted album(s)  (short tracks)"))
+        # --- Total + reportes (misma sección, labels alineados) ---
         _inner_div()
+        _inner(_dim("  Analyzed       : ") + _bold(str(total)))
+        if audit_path:
+            _inner(_dim("  Audit report   : ") + _white(os.path.basename(audit_path)))
+        _inner(_dim("  Sync report    : ") + _white(os.path.basename(csv_path)))
+        _inner(_dim("  Location       : ") + _dim(_short(os.path.dirname(csv_path), W - 18)))
+        # --- Opciones (una sola sección) ---
+        print(_bold_cyan("╠" + "═" * W + "╣"))
         if new_r or alt_r:
             _inner(f"  {_white('[1]')}  {_dim('— Copy new albums only')}")
             _inner(f"  {_white('[2]')}  {_dim('— Copy new albums + ALT tracks')}")
-            _inner_div()
-        # Sync report
-        _inner(_dim("  Sync report  ") + _white(os.path.basename(csv_path)) + _dim("  in:"))
-        _inner(_dim("  ") + _dim(_short(os.path.dirname(csv_path), W - 4)))
-        # Audit report (solo si hay warnings)
-        if audit_path:
-            _inner(_dim("  Audit report ") + _white(os.path.basename(audit_path)) + _dim("  in:"))
-            _inner(_dim("  ") + _dim(_short(os.path.dirname(audit_path), W - 4)))
         _inner(f"  {_dim('[Enter]  — Return to menu')}")
         print(_bold_cyan("╚" + "═" * W + "╝"))
         print()
@@ -875,6 +875,7 @@ def _print_cleanup_header(highlight: int = 0) -> None:
     _opt(2, "[2]", "Malformed names",  "— find folders with unexpected naming")
     _opt(3, "[3]", "Fix date format",  "— rename YYYY-MM-DD folders to YYYY")
     _opt(4, "[4]", "Fix artist names", "— fix multi-artist folders with Python list format")
+    _opt(5, "[5]", "Library audit",    "— find incomplete or corrupted albums")
     _opt_row("[0]", _dim, "Back", _dim, "")
     print(_bold_cyan("╚" + "═" * W + "╝"))
 
@@ -884,7 +885,7 @@ def _ask_cleanup_mode() -> object:
     choice = input(f"  {_bold('›')} ").strip()
     if choice == "0":
         return _BACK
-    if choice in ("1", "2", "3", "4"):
+    if choice in ("1", "2", "3", "4", "5"):
         n = int(choice)
         _clear()
         _print_cleanup_header(highlight=n)
@@ -892,7 +893,8 @@ def _ask_cleanup_mode() -> object:
         if choice == "2": return _CLEANUP_BADNAMES
         if choice == "3": return _CLEANUP_DATEFIX
         if choice == "4": return _CLEANUP_ARTIST
-    print(f"\n  {_bold_red('[!]')}  Invalid option — enter 0–4.")
+        if choice == "5": return _CLEANUP_AUDIT
+    print(f"\n  {_bold_red('[!]')}  Invalid option — enter 0–5.")
     return _ask_cleanup_mode()
 
 
@@ -1334,6 +1336,92 @@ def _run_artistfix_pipeline(library: str) -> None:
 
 
 # ---------------------------------------------------------------------------
+# Utils — Library Audit pipeline
+# ---------------------------------------------------------------------------
+
+def _run_library_audit_pipeline(
+    library_repo:      LibraryRepository,
+    reporter:          ReportService,
+    min_tracks:        int   = 3,
+    min_duration_sec:  int   = 60,
+    short_track_ratio: float = 0.33,
+) -> None:
+    """
+    Audita la biblioteca principal (Destination) en busca de álbumes
+    incompletos (pocos tracks) o corruptos (pistas muy cortas).
+
+    Reutiliza SourceAuditor pasándole LibraryRepository, que implementa
+    la misma interfaz list_flac_files(). Solo genera reporte — no modifica nada.
+    """
+    logger = logging.getLogger(__name__)
+
+    if not library_repo._library:
+        print(f"\n  {_bold_red('[!]')}  Destination not configured — use Settings.\n")
+        input(f"  {_dim('Press Enter to continue…')}")
+        return
+
+    print(f"\n  {_dim('Scanning library…')}")
+    entries = library_repo.collect_album_paths()
+
+    if not entries:
+        print(f"\n  {_bold_red('[!]')}  No albums found in Destination.\n")
+        input(f"  {_dim('Press Enter to continue…')}")
+        return
+
+    albums_str = f"{len(entries)} album{'s' if len(entries) != 1 else ''}"
+    print(f"  {_dim('Destination —')}  {_bold_cyan(albums_str)} found\n")
+
+    auditor  = SourceAuditor(library_repo, min_tracks, min_duration_sec, short_track_ratio)
+    warnings: list = []
+
+    bar_fmt = "  " + _bold_yellow("Auditing...") + "  {bar:20}  {n_fmt:>4}/{total_fmt}  {elapsed}"
+    with tqdm(
+        total=len(entries), desc="", unit="",
+        bar_format=bar_fmt, dynamic_ncols=False,
+        ncols=90, mininterval=0.1, leave=True, file=sys.stderr,
+    ) as bar:
+        warnings = auditor.audit(entries, on_progress=lambda: bar.update(1))
+
+    few_r   = [w for w in warnings if w.warning_type == WarningType.FEW_TRACKS]
+    short_r = [w for w in warnings if w.warning_type == WarningType.SHORT_TRACKS]
+
+    # --- Result box ---
+    print()
+    print(_bold_cyan("╔" + "═" * W + "╗"))
+    title = "LIBRARY  AUDIT  COMPLETE"
+    pad_l = (W - len(title)) // 2
+    pad_r = W - len(title) - pad_l
+    print(_bold_cyan("║") + " " * pad_l + _bold_cyan(title) + " " * pad_r + _bold_cyan("║"))
+    print(_bold_cyan("╠" + "═" * W + "╣"))
+    _inner(_dim("  Destination  :  ") + _white(_short(library_repo._library, W - 20)))
+    print(_bold_cyan("╠" + "═" * W + "╣"))
+    _inner(_dim("  Albums scanned  :  ") + _bold(str(len(entries))))
+    _inner_div()
+
+    if not warnings:
+        _inner(f"  {_bold_green('[✓]')}  No issues found — library looks clean.")
+    else:
+        _inner("  " + _bold_yellow("[ WARN ]") + f"  {len(warnings):>3}  " + _dim("issue(s) detected"))
+        if few_r:
+            _inner("  " + _dim(f"  ↳  {len(few_r):>2}  incomplete album(s)  (few tracks)"))
+            for w in few_r:
+                _inner(_dim(f"       {_short(w.artist + ' — ' + w.album, W - 10)}  {w.detail}"))
+        if short_r:
+            _inner("  " + _dim(f"  ↳  {len(short_r):>2}  corrupted album(s)  (short tracks)"))
+            for w in short_r:
+                _inner(_dim(f"       {_short(w.artist + ' — ' + w.album, W - 10)}  {w.detail}"))
+        _inner_div()
+        audit_path = reporter.save_audit_csv(warnings)
+        logger.info("Library audit: %d warnings → %s", len(warnings), audit_path)
+        _inner(_dim("  Audit report ") + _white(os.path.basename(audit_path)) + _dim("  in:"))
+        _inner(_dim("  ") + _dim(_short(os.path.dirname(audit_path), W - 4)))
+
+    print(_bold_cyan("╚" + "═" * W + "╝"))
+    print()
+    input(f"  {_dim('Press Enter to return to menu…')}")
+
+
+# ---------------------------------------------------------------------------
 # Entry point
 # ---------------------------------------------------------------------------
 
@@ -1498,6 +1586,14 @@ def run_menu(source: str, library: str, report_folder: str,
                     _run_datefix_pipeline(library)
                 elif action is _CLEANUP_ARTIST:
                     _run_artistfix_pipeline(library)
+                elif action is _CLEANUP_AUDIT:
+                    _run_library_audit_pipeline(
+                        library_repo=library_repo,
+                        reporter=reporter,
+                        min_tracks=min_tracks,
+                        min_duration_sec=min_duration_sec,
+                        short_track_ratio=short_track_ratio,
+                    )
 
                 _clear()
                 _print_cleanup_header()
