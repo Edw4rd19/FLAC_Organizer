@@ -26,8 +26,9 @@ import sys
 from tqdm import tqdm
 
 from .cache import MD5Cache
+from .auditor import SourceAuditor
 from .dedup import DedupService, DuplicatePair, DedupResult, BadNameEntry, ArtistFixService
-from .models import SyncStatus, AlbumResult
+from .models import SyncStatus, AlbumResult, AlbumWarning, WarningType
 from .reports import ReportService
 from .repositories import LibraryRepository, SourceRepository
 from .service import SyncService
@@ -176,7 +177,7 @@ def _inner_div() -> None:
 # Cada fila empieza con un espacio de margen " " ya incluido en el content.
 # Estructura visible: " " + " [K] " + " " + label + " " + desc
 _KEY_W   = 3    # "[1]"
-_LABEL_W = 21   # "Sync to Destination" cabe en 21 con padding
+_LABEL_W = 21   # "Sync Music Library" cabe en 21 con padding
 
 
 def _opt_row(key: str, key_fn, label: str, label_fn, desc: str) -> None:
@@ -187,38 +188,37 @@ def _opt_row(key: str, key_fn, label: str, label_fn, desc: str) -> None:
     _inner(f"  {k}   {l}  {d}")
 
 
-def _print_header(source: str, destination: str, highlight: int = 0) -> None:
-    title   = "FLAC  ORGANIZER"
-    src_val = source      or _bold_red("(not set)")
-    dst_val = destination or _bold_red("(not set)")
+def _print_header(source: str, destination: str, highlight: int = 1) -> None:
+    title  = "CRATE  CURATOR"
+    # Cada columna ocupa la mitad del ancho interior (W=72 → 36 cada una)
+    COL    = W // 2   # 36
 
-    max_path = W - 20
-    src_disp = _white(_short(src_val, max_path))
-    dst_disp = _white(_short(dst_val, max_path))
+    def _cell(key: str, label: str, active: bool) -> str:
+        """Celda de una columna: '  [K]  Label' con ancho fijo = COL."""
+        k_fn = _bold_green if active else _white
+        l_fn = _bold_green if active else _white
+        k    = k_fn(key)
+        l    = l_fn(label)
+        content = f"  {k}   {l}"
+        pad = COL - _vis_len(content)
+        return content + " " * max(0, pad)
 
-    def _opt(n: int, key: str, label: str, desc: str) -> None:
-        if n == highlight:
-            _opt_row(key, _bold_green, label, _bold_green, desc)
-        else:
-            _opt_row(key, _white, label, _white, desc)
+    def _row(n_left: int, key_left: str, label_left: str,
+             n_right: int, key_right: str, label_right: str) -> None:
+        left  = _cell(key_left,  label_left,  n_left  == highlight)
+        right = _cell(key_right, label_right, n_right == highlight)
+        print(_bold_cyan("║") + left + right + _bold_cyan("║"))
 
     print()
     print(_bold_cyan("╔" + "═" * W + "╗"))
-    # Título centrado — el content ocupa W chars visibles exactos
     pad_l = (W - len(title)) // 2
     pad_r = W - len(title) - pad_l
     print(_bold_cyan("║") + " " * pad_l + _bold_cyan(title) + " " * pad_r + _bold_cyan("║"))
     print(_bold_cyan("╠" + "═" * W + "╣"))
-    _inner(_dim("  Source      :  ") + src_disp)
-    _inner(_dim("  Destination :  ") + dst_disp)
-    print(_bold_cyan("╠" + "═" * W + "╣"))
-    _opt(1, "[1]", "Analyze Source",      "— scan & compare, no files copied")
-    _opt(2, "[2]", "Sync to Destination", "— copy new albums to Destination")
-    _opt(3, "[3]", "Sync to Qobuz",       "— compare library vs Qobuz catalog")
-    _opt(4, "[4]", "Settings",            "— paths, cache management")
-    _opt(5, "[5]", "Library Cleanup",     "— find & remove full-date duplicates")
-    _opt_row("[0]", _dim, "Exit", _dim,   "")
+    _row(1, "[1]", "Sync Music Library", 2, "[2]", "Utils")
+    _row(3, "[3]", "Settings",           0, "[0]", "Exit")
     print(_bold_cyan("╚" + "═" * W + "╝"))
+
 
 
 # ---------------------------------------------------------------------------
@@ -231,19 +231,17 @@ _CHANGE_PATHS_S = object()
 _INVAL_SRC      = object()
 _INVAL_DST      = object()
 
-# Submenú Sync local
-_SYNC_MENU = object()
-_SYNC_NEW  = object()
-_SYNC_ALL  = object()
+# Sync Music Library sentinels
+_SYNC_LIBRARY = object()
+_UTILS        = object()
 
-# Submenú Qobuz
+# Qobuz submenu
 _QOBUZ_MENU        = object()
 _QOBUZ_ALL_LIBRARY = object()
 _QOBUZ_FROM_FILE   = object()
 _QOBUZ_FROM_ARTIST = object()
 
-# Library cleanup
-_LIBRARY_CLEANUP  = object()
+# Utils (Library cleanup)
 _CLEANUP_DEDUP    = object()
 _CLEANUP_BADNAMES = object()
 _CLEANUP_DATEFIX  = object()
@@ -331,48 +329,6 @@ def _invalidate_cache(cache_file: str, label: str, logger: logging.Logger) -> No
     else:
         print(f"\n  {_dim('[—]')}  Cancelled.\n")
 
-
-# ---------------------------------------------------------------------------
-# Sync submenu
-# ---------------------------------------------------------------------------
-
-def _print_sync_header(highlight: int = 0) -> None:
-    title = "SYNC  TO  DESTINATION"
-
-    def _opt(n: int, key: str, label: str, desc: str) -> None:
-        if n == highlight:
-            _opt_row(key, _bold_green, label, _bold_green, desc)
-        else:
-            _opt_row(key, _white, label, _white, desc)
-
-    print()
-    print(_bold_cyan("╔" + "═" * W + "╗"))
-    pad_l = (W - len(title)) // 2
-    pad_r = W - len(title) - pad_l
-    print(_bold_cyan("║") + " " * pad_l + _bold_cyan(title) + " " * pad_r + _bold_cyan("║"))
-    print(_bold_cyan("╠" + "═" * W + "╣"))
-    _opt(1, "[1]", "Copy new albums only",  "— copy NEW albums, skip ALT tracks")
-    _opt(2, "[2]", "Copy new + ALT tracks", "— copy NEW albums and ALT/ tracks")
-    _opt_row("[0]", _dim, "Back", _dim,      "")
-    print(_bold_cyan("╚" + "═" * W + "╝"))
-
-
-def _ask_sync_mode() -> object:
-    """Lee la opción del submenú Sync y devuelve el sentinel correspondiente."""
-    print()
-    choice = input(f"  {_bold('›')} ").strip()
-
-    if choice == "0":
-        return _BACK
-    if choice in ("1", "2"):
-        n = int(choice)
-        _clear()
-        _print_sync_header(highlight=n)
-        if choice == "1": return _SYNC_NEW
-        if choice == "2": return _SYNC_ALL
-
-    print(f"\n  {_bold_red('[!]')}  Invalid option — enter 0, 1 or 2.")
-    return _ask_sync_mode()
 
 
 # ---------------------------------------------------------------------------
@@ -552,28 +508,309 @@ def _run_qobuz_pipeline(library: str, report_folder: str,
 
 
 # ---------------------------------------------------------------------------
-# Menú principal
+# Menú principal  (3 opciones)
 # ---------------------------------------------------------------------------
 
-def _ask_mode(source: str, destination: str) -> "bool | object | None":
+def _ask_mode(source: str, destination: str) -> "object | None":
     """Lee la opción principal y devuelve el sentinel correspondiente."""
     print()
     choice = input(f"  {_bold('›')} ").strip()
 
-    if choice in ("0", "1", "2", "3", "4", "5"):
+    if choice in ("0", "1", "2", "3"):
         n = int(choice)
-        if n > 0:
-            _clear()
-            _print_header(source, destination, highlight=n)
         if choice == "0": return None
-        if choice == "1": return False
-        if choice == "2": return _SYNC_MENU
-        if choice == "3": return _QOBUZ_MENU
-        if choice == "4": return _SETTINGS
-        if choice == "5": return _LIBRARY_CLEANUP
+        if choice == "1": return _SYNC_LIBRARY
+        if choice == "2": return _UTILS
+        if choice == "3": return _SETTINGS
 
-    print(f"\n  {_bold_red('[!]')}  Invalid option — enter 0–5.")
+    print(f"\n  {_bold_red('[!]')}  Invalid option — enter 0–3.")
     return _ask_mode(source, destination)
+
+
+# ---------------------------------------------------------------------------
+# Sync Music Library submenu
+# ---------------------------------------------------------------------------
+
+def _print_sync_library_header(highlight: int = 0) -> None:
+    title = "SYNC  MUSIC  LIBRARY"
+
+    def _opt(n: int, key: str, label: str, desc: str) -> None:
+        if n == highlight:
+            _opt_row(key, _bold_green, label, _bold_green, desc)
+        else:
+            _opt_row(key, _white, label, _white, desc)
+
+    print()
+    print(_bold_cyan("╔" + "═" * W + "╗"))
+    pad_l = (W - len(title)) // 2
+    pad_r = W - len(title) - pad_l
+    print(_bold_cyan("║") + " " * pad_l + _bold_cyan(title) + " " * pad_r + _bold_cyan("║"))
+    print(_bold_cyan("╠" + "═" * W + "╣"))
+    _opt(1, "[1]", "External Library", "— analyze & sync from Source folder")
+    _opt(2, "[2]", "Qobuz",            "— compare library vs Qobuz catalog")
+    _opt_row("[0]", _dim, "Back", _dim, "")
+    print(_bold_cyan("╚" + "═" * W + "╝"))
+
+
+def _ask_sync_library_mode() -> object:
+    print()
+    choice = input(f"  {_bold('›')} ").strip()
+    if choice == "0":
+        return _BACK
+    if choice in ("1", "2"):
+        if choice == "1": return _SYNC_LIBRARY_EXT
+        if choice == "2": return _QOBUZ_MENU
+    print(f"\n  {_bold_red('[!]')}  Invalid option — enter 0, 1 or 2.")
+    return _ask_sync_library_mode()
+
+
+_SYNC_LIBRARY_EXT = object()   # sentinel External Library
+
+
+# ---------------------------------------------------------------------------
+# External Library — analyze-first flow
+# ---------------------------------------------------------------------------
+
+def _run_external_library_flow(
+    source_repo:       SourceRepository,
+    library_repo:      LibraryRepository,
+    source_cache:      MD5Cache,
+    library_cache:     MD5Cache,
+    reporter:          ReportService,
+    min_tracks:        int   = 3,
+    min_duration_sec:  int   = 60,
+    short_track_ratio: float = 0.33,
+) -> None:
+    """
+    1. Corre el análisis (dry-run) + auditoría de calidad de Source
+    2. Muestra pantalla de resultados con sección de warnings
+    3. Si el usuario elige copiar, lanza la copia y muestra resumen final
+    """
+    logger = logging.getLogger(__name__)
+
+    results, entries = _run_analysis(source_repo, library_repo, source_cache, library_cache)
+    if results is None:
+        return
+
+    # --- Auditoría de Source -------------------------------------------
+    auditor  = SourceAuditor(source_repo, min_tracks, min_duration_sec, short_track_ratio)
+    warnings = auditor.audit(entries)
+
+    csv_path   = reporter.save_csv(results)
+    audit_path = reporter.save_audit_csv(warnings) if warnings else None
+    logger.info("Analysis complete. Sync CSV: %s", csv_path)
+    if audit_path:
+        logger.info("Audit warnings: %d  →  %s", len(warnings), audit_path)
+
+    _show_analysis_results(
+        results=results,
+        warnings=warnings,
+        reporter=reporter,
+        csv_path=csv_path,
+        audit_path=audit_path,
+        source_repo=source_repo,
+        library_repo=library_repo,
+        source_cache=source_cache,
+        library_cache=library_cache,
+    )
+
+
+def _run_analysis(
+    source_repo:   SourceRepository,
+    library_repo:  LibraryRepository,
+    source_cache:  MD5Cache,
+    library_cache: MD5Cache,
+) -> "tuple[list, list] | tuple[None, None]":
+    """Dry-run pipeline. Devuelve (results, entries) o (None, None) si no hay álbumes."""
+    logger  = logging.getLogger(__name__)
+    service = SyncService(source_repo, library_repo)
+
+    entries = source_repo.collect_album_paths()
+    if not entries:
+        print(f"\n  {_bold_red('[!]')}  No albums found in Source — check the path.\n")
+        logger.warning("No albums found in source.")
+        return None, None
+
+    multi      = sum(1 for e in entries if e.disk_suffix)
+    albums_str = f"{len(entries)} album{'s' if len(entries) != 1 else ''}"
+    print(f"\n  {_dim('External library —')}  {_bold_cyan(albums_str)} found\n")
+    logger.info("Albums: %d total (%d multi-disc)", len(entries), multi)
+
+    results = []
+    bar_fmt = "  " + _bold_green("Analyzing...") + "  {bar:20}  {n_fmt:>4}/{total_fmt}  {elapsed}"
+
+    try:
+        with tqdm(
+            total=len(entries), desc="", unit="",
+            bar_format=bar_fmt, dynamic_ncols=False,
+            ncols=90, mininterval=0.1, leave=True, file=sys.stderr,
+        ) as bar:
+            for entry in entries:
+                result = service.process_album(entry, copy_enabled=False)
+                results.append(result)
+                bar.update(1)
+    finally:
+        source_cache.save_compact(source_repo.get_all_seen_files())
+        library_cache.save()
+        source_repo.reset_seen_files()
+
+    return results, entries
+
+
+def _show_analysis_results(
+    results:       list,
+    warnings:      list,
+    reporter:      ReportService,
+    csv_path:      str,
+    audit_path:    "str | None",
+    source_repo:   SourceRepository,
+    library_repo:  LibraryRepository,
+    source_cache:  MD5Cache,
+    library_cache: MD5Cache,
+) -> None:
+    """Pantalla de resultados del análisis con opciones de copia."""
+    new_r   = [r for r in results if r.status == SyncStatus.NEW]
+    alt_r   = [r for r in results if r.status == SyncStatus.ALT]
+    skipped = [r for r in results if r.status == SyncStatus.SKIPPED]
+    err_r   = [r for r in results if r.status == SyncStatus.ERROR]
+    total   = len(results)
+
+    few_r   = [w for w in warnings if w.warning_type == WarningType.FEW_TRACKS]
+    short_r = [w for w in warnings if w.warning_type == WarningType.SHORT_TRACKS]
+
+    def _draw_box() -> None:
+        print()
+        print(_bold_cyan("╔" + "═" * W + "╗"))
+        title = "ANALYSIS  COMPLETE"
+        pad_l = (W - len(title)) // 2
+        pad_r = W - len(title) - pad_l
+        print(_bold_cyan("║") + " " * pad_l + _bold_cyan(title) + " " * pad_r + _bold_cyan("║"))
+        print(_bold_cyan("╠" + "═" * W + "╣"))
+        _inner(_dim("  Source      :  ") + _white(_short(source_repo._source, W - 20)))
+        _inner(_dim("  Destination :  ") + _white(_short(library_repo._library, W - 20)))
+        print(_bold_cyan("╠" + "═" * W + "╣"))
+        _inner(_dim("  Total processed  :  ") + _bold(str(total)))
+        _inner_div()
+        _inner("  " + _bold_green("[ NEW ]") + f"  {len(new_r):>4}  " + _dim("album(s) not in Destination"))
+        _inner("  " + _bold_yellow("[ ALT ]") + f"  {len(alt_r):>4}  " + _dim("album(s) with differing tracks"))
+        _inner("  " + _dim(f"[ --- ]  {len(skipped):>4}  album(s) already in sync"))
+        if err_r:
+            _inner("  " + _bold_red("[ ERR ]") + f"  {len(err_r):>4}  " + _dim("error(s) — check the log"))
+        # --- Warnings section ---
+        if warnings:
+            _inner_div()
+            _inner("  " + _bold_yellow("[ WARN ]") + f"  {len(warnings):>3}  " + _dim("source issue(s) detected"))
+            if few_r:
+                _inner("  " + _dim(f"  ↳  {len(few_r):>2}  incomplete album(s)  (few tracks)"))
+                for w in few_r:
+                    _inner(_dim(f"       {_short(w.artist + ' — ' + w.album, W - 10)}  {w.detail}"))
+            if short_r:
+                _inner("  " + _dim(f"  ↳  {len(short_r):>2}  corrupted album(s)  (short tracks / expired token)"))
+                for w in short_r:
+                    _inner(_dim(f"       {_short(w.artist + ' — ' + w.album, W - 10)}  {w.detail}"))
+        _inner_div()
+        if new_r or alt_r:
+            _inner(f"  {_white('[1]')}  {_dim('— Copy new albums only')}")
+            _inner(f"  {_white('[2]')}  {_dim('— Copy new albums + ALT tracks')}")
+            _inner_div()
+        # Sync report
+        _inner(_dim("  Sync report  ") + _white(os.path.basename(csv_path)) + _dim("  in:"))
+        _inner(_dim("  ") + _dim(_short(os.path.dirname(csv_path), W - 4)))
+        # Audit report (solo si hay warnings)
+        if audit_path:
+            _inner(_dim("  Audit report ") + _white(os.path.basename(audit_path)) + _dim("  in:"))
+            _inner(_dim("  ") + _dim(_short(os.path.dirname(audit_path), W - 4)))
+        _inner(f"  {_dim('[Enter]  — Return to menu')}")
+        print(_bold_cyan("╚" + "═" * W + "╝"))
+        print()
+
+    while True:
+        _draw_box()
+        choice = input(f"  {_bold('›')} ").strip().lower()
+
+        if choice in ("1", "2") and (new_r or alt_r):
+            _run_copy(
+                source_repo=source_repo,
+                library_repo=library_repo,
+                source_cache=source_cache,
+                library_cache=library_cache,
+                reporter=reporter,
+                copy_alt=(choice == "2"),
+            )
+        return
+
+
+def _run_copy(
+    source_repo:   SourceRepository,
+    library_repo:  LibraryRepository,
+    source_cache:  MD5Cache,
+    library_cache: MD5Cache,
+    reporter:      ReportService,
+    copy_alt:      bool,
+) -> None:
+    """Pipeline de copia + pantalla de resumen final."""
+    logger  = logging.getLogger(__name__)
+    service = SyncService(source_repo, library_repo)
+
+    mode_log = "COPY+ALT" if copy_alt else "COPY"
+    mode     = "Syncing (NEW + ALT)..." if copy_alt else "Syncing (NEW only)..."
+    logger.info("Copy pipeline started [mode: %s]", mode_log)
+
+    entries = source_repo.collect_album_paths()
+    if not entries:
+        print(f"\n  {_bold_red('[!]')}  No albums found in Source.\n")
+        return
+
+    results = []
+    bar_fmt = "  " + _bold_green(mode) + "  {bar:20}  {n_fmt:>4}/{total_fmt}  {elapsed}"
+
+    try:
+        with tqdm(
+            total=len(entries), desc="", unit="",
+            bar_format=bar_fmt, dynamic_ncols=False,
+            ncols=90, mininterval=0.1, leave=True, file=sys.stderr,
+        ) as bar:
+            for entry in entries:
+                result = service.process_album(entry, copy_enabled=True, copy_alt=copy_alt)
+                results.append(result)
+                bar.update(1)
+    finally:
+        source_cache.save_compact(source_repo.get_all_seen_files())
+        library_cache.save()
+        source_repo.reset_seen_files()
+
+    csv_path = reporter.save_csv(results)
+    logger.info("Copy complete. CSV: %s", csv_path)
+
+    new_r = [r for r in results if r.status == SyncStatus.NEW]
+    alt_r = [r for r in results if r.status == SyncStatus.ALT]
+    skipped = [r for r in results if r.status == SyncStatus.SKIPPED]
+    err_r = [r for r in results if r.status == SyncStatus.ERROR]
+
+    print()
+    print(_bold_cyan("╔" + "═" * W + "╗"))
+    title = "SYNC  COMPLETE"
+    pad_l = (W - len(title)) // 2
+    pad_r = W - len(title) - pad_l
+    print(_bold_cyan("║") + " " * pad_l + _bold_cyan(title) + " " * pad_r + _bold_cyan("║"))
+    print(_bold_cyan("╠" + "═" * W + "╣"))
+    _inner(_dim("  Total processed  :  ") + _bold(str(len(results))))
+    _inner_div()
+    _inner("  " + _bold_green("[ NEW ]") + f"  {len(new_r):>4}  " + _dim("album(s) copied to Destination"))
+    _inner("  " + _bold_yellow("[ ALT ]") + f"  {len(alt_r):>4}  " + _dim("album(s) with differing tracks"))
+    _inner("  " + _dim(f"[ --- ]  {len(skipped):>4}  album(s) already in sync"))
+    if err_r:
+        _inner("  " + _bold_red("[ ERR ]") + f"  {len(err_r):>4}  " + _dim("error(s) — check the log"))
+    _inner_div()
+    report_name = os.path.basename(csv_path)
+    report_dir  = os.path.dirname(csv_path)
+    _inner(_dim("  Report  ") + _white(report_name) + _dim("  generated in:"))
+    _inner(_dim("  ") + _dim(_short(report_dir, W - 4)))
+    _inner(f"  {_dim('[Enter]  — Return to menu')}")
+    print(_bold_cyan("╚" + "═" * W + "╝"))
+    print()
+
+    input(f"  {_bold('›')} ")
 
 
 # ---------------------------------------------------------------------------
@@ -613,161 +850,6 @@ def _ask_paths(current_source: str, current_dest: str) -> "tuple[str, str]":
 
     return new_source, new_dest
 
-
-# ---------------------------------------------------------------------------
-# Pipeline
-# ---------------------------------------------------------------------------
-
-def _run_pipeline(
-    source_repo:   SourceRepository,
-    library_repo:  LibraryRepository,
-    source_cache:  MD5Cache,
-    library_cache: MD5Cache,
-    reporter:      ReportService,
-    copy_enabled:  bool,
-    copy_alt:      bool = False,
-) -> None:
-    logger = logging.getLogger(__name__)
-    service  = SyncService(source_repo, library_repo)
-
-    if not copy_enabled:
-        mode     = "Analyzing..."
-        mode_log = "ANALYZE"
-    elif copy_alt:
-        mode     = "Syncing (NEW + ALT)..."
-        mode_log = "COPY+ALT"
-    else:
-        mode     = "Syncing (NEW only)..."
-        mode_log = "COPY"
-
-    logger.info("Pipeline started [mode: %s]", mode_log)
-
-    entries = source_repo.collect_album_paths()
-    if not entries:
-        print(f"\n  {_bold_red('[!]')}  No albums found in Source — check the path.\n")
-        logger.warning("No albums found in source.")
-        return
-
-    multi = sum(1 for e in entries if e.disk_suffix)
-    albums_str = f"{len(entries)} album{'s' if len(entries) != 1 else ''}"
-    multi_str  = f"  ·  {multi} multi-disc" if multi else ""
-    print(f"\n  {_dim('Source —')}  {_bold_cyan(albums_str)} found{_dim(multi_str)}\n")
-    logger.info("Albums: %d total (%d multi-disc)", len(entries), multi)
-
-    results = []
-
-    # Una sola línea limpia: "  Analyzing...  ████████  267/267  07:40"
-    bar_fmt = "  " + _bold_green(mode) + "  {bar:20}  {n_fmt:>4}/{total_fmt}  {elapsed}"
-
-    try:
-        with tqdm(
-            total         = len(entries),
-            desc          = "",
-            unit          = "",
-            bar_format    = bar_fmt,
-            dynamic_ncols = False,
-            ncols         = 90,
-            mininterval   = 0.1,
-            leave         = True,
-            file          = sys.stderr,
-        ) as bar:
-            for entry in entries:
-                result = service.process_album(
-                    entry,
-                    copy_enabled=copy_enabled,
-                    copy_alt=copy_alt,
-                )
-                results.append(result)
-                bar.update(1)
-
-    finally:
-        source_cache.save_compact(source_repo.get_all_seen_files())
-        logger.info("Source cache saved (%d entries)", len(source_cache))
-        library_cache.save()
-        logger.info("Library cache saved (%d entries)", len(library_cache))
-        source_repo.reset_seen_files()   # limpiar entre runs consecutivos
-
-    csv_path = reporter.save_csv(results)
-    logger.info("Pipeline completed. CSV: %s", csv_path)
-    _show_results_screen(results, reporter, csv_path)   # una sola vez
-
-
-def _show_results_screen(results: list, reporter: ReportService, csv_path: str) -> None:
-    """
-    Pantalla de resultados post-pipeline.
-    Muestra conteos dentro de la caja del mismo estilo que el menú principal.
-    [V] despliega el detalle completo de NEW / ALT / ERR con colores.
-    """
-
-    new_r   = [r for r in results if r.status == SyncStatus.NEW]
-    alt_r   = [r for r in results if r.status == SyncStatus.ALT]
-    skipped = [r for r in results if r.status == SyncStatus.SKIPPED]
-    err_r   = [r for r in results if r.status == SyncStatus.ERROR]
-    total   = len(results)
-
-    def _draw_box() -> None:
-        print()
-        print(_bold_cyan("╔" + "═" * W + "╗"))
-        title = "RUN  COMPLETE"
-        pad_l = (W - len(title)) // 2
-        pad_r = W - len(title) - pad_l
-        print(_bold_cyan("║") + " " * pad_l + _bold_cyan(title) + " " * pad_r + _bold_cyan("║"))
-        print(_bold_cyan("╠" + "═" * W + "╣"))
-        _inner(_dim("  Total processed  :  ") + _bold(str(total)))
-        _inner_div()
-        _inner("  " + _bold_green(f"[ NEW ]") + f"  {len(new_r):>4}  " + _dim("album(s) added to Destination"))
-        _inner("  " + _bold_yellow(f"[ ALT ]") + f"  {len(alt_r):>4}  " + _dim("album(s) with differing tracks"))
-        _inner("  " + _dim(f"[ --- ]  {len(skipped):>4}  album(s) already in sync"))
-        if err_r:
-            _inner("  " + _bold_red(f"[ ERR ]") + f"  {len(err_r):>4}  " + _dim("error(s) — check the log"))
-        _inner_div()
-        _inner("  " + _white("[V]") + _dim("  — View full report"))
-        _inner("  " + _dim("[Enter]  — Return to menu"))
-        print(_bold_cyan("╚" + "═" * W + "╝"))
-        print()
-
-    _draw_box()
-    choice = input(f"  {_bold('›')} ").strip().lower()
-
-    if choice != "v":
-        return
-
-    # ---- Reporte detallado con colores ------------------------------------
-    print()
-    print(_bold_cyan("═" * (W + 2)))
-    print(_bold_cyan("  FULL REPORT"))
-    print(_bold_cyan("═" * (W + 2)))
-
-    if new_r:
-        print(f"\n  {_bold_green('[ NEW ]')}  {_dim(str(len(new_r)) + ' album(s)')}")
-        print(_dim("  " + "─" * W))
-        for r in new_r:
-            suffix = _dim(f"  [{r.disk_suffix}]") if r.disk_suffix else ""
-            print(f"  + {_short(r.dest_path, W - 4)}{suffix}")
-
-    if alt_r:
-        print(f"\n  {_bold_yellow('[ ALT ]')}  {_dim(str(len(alt_r)) + ' album(s)')}")
-        print(_dim("  " + "─" * W))
-        for r in alt_r:
-            suffix = _dim(f"  [{r.disk_suffix}]") if r.disk_suffix else ""
-            print(f"  ~ {_short(r.dest_path, W - 4)}{suffix}")
-            for t in r.alt_tracks:
-                reason = r.alt_reasons.get(t, "") if r.alt_reasons else ""
-                reason_str = _dim(f"  ↳  {reason}") if reason else ""
-                print(f"      {_dim(t)}{reason_str}")
-
-    if err_r:
-        print(f"\n  {_bold_red('[ ERR ]')}  {_dim(str(len(err_r)) + ' error(s)')}")
-        print(_dim("  " + "─" * W))
-        for r in err_r:
-            print(f"  ! {_short(r.source_path, W - 4)}")
-            if r.error_msg:
-                print(f"      {_dim(r.error_msg)}")
-
-    print(f"\n{_dim('═' * (W + 2))}")
-    print(f"  {_dim('CSV  →')}  {_dim(csv_path)}")
-    print()
-    input(f"  {_dim('Press Enter to return to the menu…')}")
 
 
 # ---------------------------------------------------------------------------
@@ -1257,11 +1339,14 @@ def _run_artistfix_pipeline(library: str) -> None:
 
 def run_menu(source: str, library: str, report_folder: str,
              extension: str, log_file: str,
-             source_cache_file: str, library_cache_file: str) -> None:
+             source_cache_file: str, library_cache_file: str,
+             min_tracks: int = 3,
+             min_duration_sec: int = 60,
+             short_track_ratio: float = 0.33) -> None:
     setup_logging(log_file)
     logger = logging.getLogger(__name__)
 
-    logger.info("FLAC Organizer started  |  Source: %s  |  Destination: %s", source, library)
+    logger.info("CrateCurator started  |  Source: %s  |  Destination: %s", source, library)
 
     _clear()
     _print_header(source, library)
@@ -1276,7 +1361,7 @@ def run_menu(source: str, library: str, report_folder: str,
         for msg in missing:
             print(f"  {_bold_red('[!]')}  Path not found  —  {_dim(msg.strip())}")
             logger.error("Path not found: %s", msg.strip())
-        print(f"\n  {_dim('Use [4] Settings to update paths or check your drives.')}")
+        print(f"\n  {_dim('Use [3] Settings to update paths or check your drives.')}")
         source  = source  if os.path.isdir(source)  else ""
         library = library if os.path.isdir(library) else ""
 
@@ -1300,66 +1385,127 @@ def run_menu(source: str, library: str, report_folder: str,
             logger.info("User exited.")
             break
 
-        if choice is _QOBUZ_MENU:
-            # ---- Submenú Sync to Qobuz -----------------------------------
-            if not library:
-                print(f"\n  {_bold_red('[!]')}  Destination not configured — use Settings.\n")
+        # ---- [1] Sync Music Library --------------------------------------
+        if choice is _SYNC_LIBRARY:
+            if not source or not library:
+                print(f"\n  {_bold_red('[!]')}  Paths not configured — use [3] Settings.\n")
+                _clear()
+                _print_header(source, library)
                 continue
+
             while True:
-                _print_qobuz_header()
-                action = _ask_qobuz_mode()
+                _print_sync_library_header()
+                action = _ask_sync_library_mode()
 
                 if action is _BACK:
                     _clear()
                     _print_header(source, library)
                     break
 
-                elif action is _QOBUZ_ALL_LIBRARY:
-                    _run_qobuz_pipeline(library, report_folder)
+                elif action is _SYNC_LIBRARY_EXT:
+                    _run_external_library_flow(
+                        source_repo=source_repo,
+                        library_repo=library_repo,
+                        source_cache=source_cache,
+                        library_cache=library_cache,
+                        reporter=reporter,
+                        min_tracks=min_tracks,
+                        min_duration_sec=min_duration_sec,
+                        short_track_ratio=short_track_ratio,
+                    )
                     _clear()
                     _print_header(source, library)
                     break
 
-                elif action is _QOBUZ_FROM_FILE:
-                    print()
-                    fpath = input(f"  {_dim('Path to artist list (.txt, one per line)  ›')} ").strip()
-                    if not os.path.isfile(fpath):
-                        print(f"  {_bold_red('[!]')}  File not found.\n")
-                        input(f"  {_dim('Press Enter to continue…')}")
+                elif action is _QOBUZ_MENU:
+                    if not library:
+                        print(f"\n  {_bold_red('[!]')}  Destination not configured.\n")
                         _clear()
-                        _print_qobuz_header(highlight=2)
+                        _print_sync_library_header()
                         continue
-                    with open(fpath, encoding="utf-8") as f:
-                        artists = [l.strip() for l in f if l.strip()]
-                    if not artists:
-                        print(f"  {_bold_red('[!]')}  File is empty.\n")
-                        input(f"  {_dim('Press Enter to continue…')}")
-                        _clear()
-                        _print_qobuz_header(highlight=2)
-                        continue
-                    print(f"  {_dim(f'{len(artists)} artist(s) loaded')}")
-                    _run_qobuz_pipeline(library, report_folder,
-                                        artist_filter=artists)
+                    while True:
+                        _print_qobuz_header()
+                        qaction = _ask_qobuz_mode()
+
+                        if qaction is _BACK:
+                            _clear()
+                            _print_sync_library_header()
+                            break
+
+                        elif qaction is _QOBUZ_ALL_LIBRARY:
+                            _run_qobuz_pipeline(library, report_folder)
+                            _clear()
+                            _print_sync_library_header()
+                            break
+
+                        elif qaction is _QOBUZ_FROM_FILE:
+                            print()
+                            fpath = input(
+                                f"  {_dim('Path to artist list (.txt)  ›')} "
+                            ).strip()
+                            if not os.path.isfile(fpath):
+                                print(f"  {_bold_red('[!]')}  File not found.\n")
+                                input(f"  {_dim('Press Enter to continue…')}")
+                                _clear()
+                                _print_qobuz_header(highlight=2)
+                                continue
+                            with open(fpath, encoding="utf-8") as f:
+                                artists = [l.strip() for l in f if l.strip()]
+                            if not artists:
+                                print(f"  {_bold_red('[!]')}  File is empty.\n")
+                                input(f"  {_dim('Press Enter to continue…')}")
+                                _clear()
+                                _print_qobuz_header(highlight=2)
+                                continue
+                            _run_qobuz_pipeline(library, report_folder,
+                                                artist_filter=artists)
+                            _clear()
+                            _print_sync_library_header()
+                            break
+
+                        elif qaction is _QOBUZ_FROM_ARTIST:
+                            print()
+                            artist = input(f"  {_dim('Artist name  ›')} ").strip()
+                            if not artist:
+                                _clear()
+                                _print_qobuz_header(highlight=3)
+                                continue
+                            _run_qobuz_pipeline(library, report_folder,
+                                                artist_filter=[artist])
+                            _clear()
+                            _print_sync_library_header()
+                            break
+                    continue   # volver al while de sync_library
+
+            continue  # volver al while principal
+
+        # ---- [2] Utils ---------------------------------------------------
+        if choice is _UTILS:
+            while True:
+                _print_cleanup_header()
+                action = _ask_cleanup_mode()
+
+                if action is _BACK:
                     _clear()
                     _print_header(source, library)
                     break
 
-                elif action is _QOBUZ_FROM_ARTIST:
-                    print()
-                    artist = input(f"  {_dim('Artist name  ›')} ").strip()
-                    if not artist:
-                        _clear()
-                        _print_qobuz_header(highlight=3)
-                        continue
-                    _run_qobuz_pipeline(library, report_folder,
-                                        artist_filter=[artist])
-                    _clear()
-                    _print_header(source, library)
-                    break
+                elif action is _CLEANUP_DEDUP:
+                    _run_dedup_pipeline(library)
+                elif action is _CLEANUP_BADNAMES:
+                    _run_badnames_pipeline(library)
+                elif action is _CLEANUP_DATEFIX:
+                    _run_datefix_pipeline(library)
+                elif action is _CLEANUP_ARTIST:
+                    _run_artistfix_pipeline(library)
+
+                _clear()
+                _print_cleanup_header()
+
             continue
 
+        # ---- [3] Settings ------------------------------------------------
         if choice is _SETTINGS:
-            # ---- Submenú Settings ----------------------------------------
             while True:
                 _print_settings_header()
                 action = _ask_settings()
@@ -1382,7 +1528,6 @@ def run_menu(source: str, library: str, report_folder: str,
 
                 elif action is _INVAL_SRC:
                     _invalidate_cache(source_cache_file, "Source", logger)
-                    # Reiniciar instancia en memoria para que no reescriba el archivo borrado
                     source_cache = MD5Cache(source_cache_file)
                     source_repo  = SourceRepository(source, extension, source_cache)
                     input(f"  {_dim('Press Enter to continue…')}")
@@ -1399,86 +1544,3 @@ def run_menu(source: str, library: str, report_folder: str,
 
             continue
 
-        if not source or not library:
-            print(f"\n  {_bold_red('[!]')}  Paths not configured — use [4] Settings.\n")
-            continue
-
-        # ---- Submenú Sync ------------------------------------------------
-        if choice is _SYNC_MENU:
-            while True:
-                _print_sync_header()
-                action = _ask_sync_mode()
-
-                if action is _BACK:
-                    _clear()
-                    _print_header(source, library)
-                    break
-
-                # _SYNC_NEW  → copy_enabled=True, copy_alt=False
-                # _SYNC_ALL  → copy_enabled=True, copy_alt=True
-                copy_alt = (action is _SYNC_ALL)
-                _run_pipeline(
-                    source_repo   = source_repo,
-                    library_repo  = library_repo,
-                    source_cache  = source_cache,
-                    library_cache = library_cache,
-                    reporter      = reporter,
-                    copy_enabled  = True,
-                    copy_alt      = copy_alt,
-                )
-                _clear()
-                _print_header(source, library)
-                break
-
-            continue
-
-        # ---- Library Cleanup --------------------------------------------
-        if choice is _LIBRARY_CLEANUP:
-            while True:
-                _print_cleanup_header()
-                action = _ask_cleanup_mode()
-
-                if action is _BACK:
-                    _clear()
-                    _print_header(source, library)
-                    break
-
-                elif action is _CLEANUP_DEDUP:
-                    _run_dedup_pipeline(library)
-                    _clear()
-                    _print_header(source, library)
-                    break
-
-                elif action is _CLEANUP_BADNAMES:
-                    _run_badnames_pipeline(library)
-                    _clear()
-                    _print_header(source, library)
-                    break
-
-                elif action is _CLEANUP_DATEFIX:
-                    _run_datefix_pipeline(library)
-                    _clear()
-                    _print_header(source, library)
-                    break
-
-                elif action is _CLEANUP_ARTIST:
-                    _run_artistfix_pipeline(library)
-                    _clear()
-                    _print_header(source, library)
-                    break
-
-            continue
-
-        # ---- Analyze (choice is False) -----------------------------------
-        _run_pipeline(
-            source_repo   = source_repo,
-            library_repo  = library_repo,
-            source_cache  = source_cache,
-            library_cache = library_cache,
-            reporter      = reporter,
-            copy_enabled  = False,
-            copy_alt      = False,
-        )
-
-        _clear()
-        _print_header(source, library)

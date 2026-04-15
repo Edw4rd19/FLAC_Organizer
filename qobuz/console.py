@@ -246,7 +246,7 @@ def run_download(api: PrivateAPI, source_path: str) -> None:
         for e in result["errors"]:
             print(f"    {dim('·')}  {e}")
     print(f"  {bold_cyan(LINE)}")
-    print(f"\n  {dim('Run main.py → Sync to Destination to add it to your library.')}")
+    print(f"\n  {dim('Run main.py → Sync Music Library to add it to your library.')}")
 
 
 # ---------------------------------------------------------------------------

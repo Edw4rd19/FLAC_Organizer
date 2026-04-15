@@ -1,4 +1,4 @@
-# AGENTS.md — FLAC Organizer
+# AGENTS.md — CrateCurator
 
 ## Descripción del proyecto
 Herramienta Python para sincronizar una carpeta de descargas de música FLAC (**Source**)
@@ -13,13 +13,21 @@ ejecución. Se opera mediante un menú interactivo en terminal con colores ANSI.
 ```
 ├── main.py                  # Entry point puro: lee config y llama a console.run_menu()
 ├── config.py                # Config inmutable (dataclass frozen). Editar aquí las rutas.
-├── FLAC_Organizer.py        # Archivo legado (monolítico). NO modificar; referencia histórica.
+├── legacy/
+│   └── FLAC_Organizer.py    # Archivo legado (monolítico). NO modificar; referencia histórica.
+├── qobuz/
+│   ├── api.py               # Cliente HTTP Qobuz
+│   ├── catalog.py           # Búsqueda y comparación contra catálogo
+│   ├── checker.py           # Lógica de verificación de álbumes
+│   ├── console.py           # Menú interactivo Qobuz
+│   └── downloader.py        # Descarga de álbumes FLAC desde Qobuz
 └── sync/
-    ├── models.py            # DataClasses: AudioMetadata, AlbumResult, SyncStatus (Enum)
+    ├── models.py            # DataClasses: AudioMetadata, AlbumResult, SyncStatus, AlbumWarning, WarningType
     ├── cache.py             # MD5Cache persistente en JSON (invalidado por mtime+size)
     ├── repositories.py      # SourceRepository + LibraryRepository + AlbumEntry (todo el I/O aquí)
     ├── service.py           # SyncService — lógica de negocio pura, sin I/O directo
-    ├── reports.py           # ReportService — resumen en consola y CSV
+    ├── auditor.py           # SourceAuditor — detecta álbumes incompletos y pistas corruptas
+    ├── reports.py           # ReportService — sync_report CSV y source_audit CSV
     ├── dedup.py             # DedupService — detecta y elimina carpetas duplicadas en Library
     └── console.py           # Menú interactivo, colores ANSI, progreso tqdm, orquestación
 ```
@@ -32,12 +40,20 @@ ejecución. Se opera mediante un menú interactivo en terminal con colores ANSI.
 python main.py
 ```
 
-Se abre un menú interactivo con las opciones:
-- `[1]` **Analyze Source** — escanea y compara sin copiar nada (dry-run)
-- `[2]` **Sync Music Library** — copia álbumes nuevos de Source a Destination
-- `[3]` **Sync to Qobuz** — compara biblioteca local contra catálogo Qobuz
-- `[4]` **Settings** — rutas y gestión de caché
-- `[5]` **Library Cleanup** — detecta y elimina carpetas duplicadas por fecha en Destination
+Se abre un menú interactivo en layout de 2 filas × 2 columnas:
+
+```
+╔════════════════════════════════════════════════════════════════════════╗
+║                          CRATE  CURATOR                               ║
+╠════════════════════════════════════════════════════════════════════════╣
+║  [1]   Sync Music Library        [2]   Utils                         ║
+║  [3]   Settings                  [0]   Exit                          ║
+╚════════════════════════════════════════════════════════════════════════╝
+```
+
+- `[1]` **Sync Music Library** — submenú con External Library y Qobuz
+- `[2]` **Utils** — Library Cleanup (dedup, bad names, date fix, artist fix)
+- `[3]` **Settings** — rutas y gestión de caché
 - `[0]` **Exit**
 
 > El entorno virtual está en `venv/`. Activar con `.\venv\Scripts\Activate.ps1`.
@@ -52,8 +68,9 @@ Se abre un menú interactivo con las opciones:
 | `cache.py` | Gestionar hashes MD5 en disco | Conocer formatos de audio |
 | `repositories.py` | Todo acceso a archivos (`os`, `shutil`, `mutagen`) | Decidir qué hacer con los datos |
 | `service.py` | Reglas de comparación NEW/ALT/SKIPPED | Llamar `os`, `shutil` directamente |
+| `auditor.py` | Detectar álbumes incompletos y pistas corruptas en Source | Modificar archivos, UI |
 | `dedup.py` | Detectar/eliminar duplicados por formato de fecha | Conocer formatos de audio, UI |
-| `reports.py` | Formatear y guardar resultados | Modificar archivos de la biblioteca |
+| `reports.py` | Formatear y guardar resultados (sync_report + source_audit) | Modificar archivos de la biblioteca |
 | `console.py` | Menú, colores, progreso tqdm, orquestación del pipeline | Lógica de negocio, I/O de audio |
 | `main.py` | Leer config e invocar `console.run_menu()` | Cualquier otra lógica |
 
@@ -146,7 +163,45 @@ Columnas: `TYPE, ARTIST, ALBUM, QUALITY, DISK, DEST_PATH, TRACK, REASON, ERROR`
 - `QUALITY` → quality_tag del álbum, ej. `[24bit-96.0kHz]`
 - `REASON` → razón textual de por qué una pista se marcó como ALT
 - Las filas `ALT_TRACK` se repiten una por pista distinta.
-- Nombre del archivo: `music_report_{timestamp}.csv` en `REPORT_FOLDER`.
+- Nombre del archivo: `sync_report_{timestamp}.csv` en `REPORT_FOLDER`.
+- El nombre del archivo y su carpeta se muestran directamente en los boxes
+  `ANALYSIS COMPLETE` y `SYNC COMPLETE` — no existe pantalla de reporte separada.
+
+### SourceAuditor — auditoría de calidad de Source
+
+`SourceAuditor` (en `sync/auditor.py`) analiza los `AlbumEntry` de Source **antes de sincronizar**
+para detectar descargas defectuosas. Produce `List[AlbumWarning]`.
+
+**Tipos de advertencia (`WarningType` en `models.py`):**
+
+| Tipo | Condición | Causa típica |
+|---|---|---|
+| `FEW_TRACKS` | Álbum con menos de `min_tracks` pistas | Descarga incompleta |
+| `SHORT_TRACKS` | Más del `short_track_ratio` de pistas duran < `min_duration_sec` s | Token expirado al descargar |
+
+**Parámetros configurables en `config.py`:**
+```python
+min_tracks        = 3      # mínimo de pistas para no generar FEW_TRACKS
+min_duration_sec  = 60     # duración mínima de pista en segundos
+short_track_ratio = 0.33   # fracción máxima de pistas cortas permitida (0–1)
+```
+
+**`AlbumWarning` (en `models.py`):**
+```python
+AlbumWarning(folder, artist, album, warning_type, detail, track_count, short_count)
+```
+
+**Flujo en el pipeline:**
+1. `_run_analysis()` → devuelve `(results, entries)`
+2. `SourceAuditor.audit(entries)` → `List[AlbumWarning]`
+3. `reporter.save_audit_csv(warnings)` → `source_audit_{timestamp}.csv`
+4. `ANALYSIS COMPLETE` muestra sección `[ WARN ]` con desglose por tipo
+5. Si hay warnings, el nombre del `source_audit` CSV aparece también en el box
+
+**Reporte de auditoría:**
+- Nombre: `source_audit_{timestamp}.csv` en `REPORT_FOLDER`
+- Columnas: `WARNING_TYPE, ARTIST, ALBUM, FOLDER, TRACK_COUNT, SHORT_COUNT, DETAIL`
+- Solo se genera si hay al menos un warning
 
 ---
 
@@ -201,3 +256,5 @@ La operación **no se puede deshacer** — el menú advierte al usuario explíci
 - El caché MD5 se escribe atómicamente (`os.replace`) para evitar corrupción en interrupciones (Ctrl+C); ambos `cache.save()` están en un bloque `finally` en `console.py`
 - El `StreamHandler` de logging fue eliminado intencionalmente — todo output a consola pasa por `tqdm.write()` para no romper la barra de progreso
 - `DedupService.find_duplicates()` solo escanea el primer nivel de carpetas bajo cada artista — no es recursivo más allá de `Library/Artist/Album/`
+- Al arrancar el análisis se imprime `External library —  N albums found` (sin multi-disc count); el menú principal no muestra Source/Destination, éstas aparecen en los boxes `ANALYSIS COMPLETE` y `SYNC COMPLETE`
+- No existe pantalla de "Full Report" separada; el nombre y carpeta del CSV se muestran inline en los boxes de resultados

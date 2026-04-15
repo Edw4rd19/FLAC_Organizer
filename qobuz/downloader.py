@@ -2,8 +2,7 @@
 downloader.py — Batch downloader de álbumes desde Qobuz.
 =========================================================
 Descarga álbumes completos en la máxima calidad disponible y los deposita
-en la carpeta SOURCE (source_new) del proyecto, lista para que el
-FLAC Organizer los sincronice con la biblioteca principal.
+en la carpeta SOURCE (source_new) del proyecto, lista para que CrateCurator los sincronice con la biblioteca principal.
 
 Flujo por álbum:
   1. get_album(album_id)              → metadata del álbum + lista de tracks

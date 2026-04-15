@@ -27,4 +27,7 @@ if __name__ == "__main__":
         log_file           = DEFAULT_CONFIG.log_file,
         source_cache_file  = DEFAULT_CONFIG.source_cache_file,
         library_cache_file = DEFAULT_CONFIG.md5_cache_file,
+        min_tracks         = DEFAULT_CONFIG.min_tracks,
+        min_duration_sec   = DEFAULT_CONFIG.min_duration_sec,
+        short_track_ratio  = DEFAULT_CONFIG.short_track_ratio,
     )

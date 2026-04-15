@@ -16,11 +16,10 @@ from __future__ import annotations
 import csv
 import logging
 import os
-import re
 from datetime import datetime
 from typing import List
 
-from .models import AlbumResult, SyncStatus
+from .models import AlbumResult, AlbumWarning, SyncStatus
 
 logger = logging.getLogger(__name__)
 
@@ -104,18 +103,13 @@ class ReportService:
 
     def save_csv(self, results: List[AlbumResult]) -> str:
         """
-        Guarda un CSV con columnas: TYPE, ARTIST, ALBUM, QUALITY, DISK, DEST_PATH, TRACK, REASON, ERROR
+        Guarda sync_report_{timestamp}.csv con el resultado de la sincronización.
+        Columnas: TYPE, ARTIST, ALBUM, QUALITY, DISK, DEST_PATH, TRACK, REASON, ERROR
         Devuelve la ruta del archivo generado.
-
-        Columnas adicionales respecto al diseño original:
-          ARTIST y ALBUM  → facilitan filtrar en Excel / LibreOffice
-          QUALITY         → el quality_tag del álbum ej. [24bit-96.0kHz]
-          REASON          → Por qué se marcó como ALT
-          ERROR           → mensaje de error cuando TYPE=ERROR
         """
         os.makedirs(self._folder, exist_ok=True)
         timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-        filename  = os.path.join(self._folder, f"music_report_{timestamp}.csv")
+        filename  = os.path.join(self._folder, f"sync_report_{timestamp}.csv")
 
         with open(filename, mode="w", newline="", encoding="utf-8-sig") as fh:
             writer = csv.writer(fh)
@@ -141,6 +135,33 @@ class ReportService:
                 elif r.status == SyncStatus.ERROR:
                     writer.writerow(["ERROR", artist, album, quality, disk, r.source_path, "", "", r.error_msg or ""])
 
-        logger.info("CSV report saved: %s", filename)
+        logger.info("Sync report saved: %s", filename)
+        return filename
+
+    def save_audit_csv(self, warnings: List[AlbumWarning]) -> str:
+        """
+        Guarda source_audit_{timestamp}.csv con las advertencias de la auditoría.
+        Columnas: WARNING_TYPE, ARTIST, ALBUM, FOLDER, TRACK_COUNT, SHORT_COUNT, DETAIL
+        Devuelve la ruta del archivo generado.
+        """
+        os.makedirs(self._folder, exist_ok=True)
+        timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+        filename  = os.path.join(self._folder, f"source_audit_{timestamp}.csv")
+
+        with open(filename, mode="w", newline="", encoding="utf-8-sig") as fh:
+            writer = csv.writer(fh)
+            writer.writerow(["WARNING_TYPE", "ARTIST", "ALBUM", "FOLDER", "TRACK_COUNT", "SHORT_COUNT", "DETAIL"])
+            for w in warnings:
+                writer.writerow([
+                    w.warning_type.value,
+                    w.artist,
+                    w.album,
+                    w.folder,
+                    w.track_count,
+                    w.short_count,
+                    w.detail,
+                ])
+
+        logger.info("Audit report saved: %s", filename)
         return filename
 
