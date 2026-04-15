@@ -27,11 +27,15 @@ class Config:
     log_file        : Ruta del archivo de log
     hash_workers    : Hilos paralelos para cálculo de MD5
     """
-    source_new:     str
-    library:        str
-    report_folder:  str
-    extension:      str        = ".flac"
-    hash_workers:   int        = 8
+    source_new:        str
+    library:           str
+    report_folder:     str
+    extension:         str   = ".flac"
+    hash_workers:      int   = 8
+    # --- Source auditor ---------------------------------------------------
+    min_tracks:        int   = 3     # álbumes con menos pistas generan WARNING FEW_TRACKS
+    min_duration_sec:  int   = 60    # pistas más cortas que esto se cuentan como "cortas"
+    short_track_ratio: float = 0.33  # si más del 33 % son cortas → WARNING SHORT_TRACKS
 
     @property
     def md5_cache_file(self) -> str:

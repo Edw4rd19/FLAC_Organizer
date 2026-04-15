@@ -82,3 +82,35 @@ class AlbumResult:
     alt_reasons:  dict[str, str]          = field(default_factory=dict)
     error_msg:    Optional[str]           = None
 
+
+# ---------------------------------------------------------------------------
+# Source audit warnings
+# ---------------------------------------------------------------------------
+
+class WarningType(Enum):
+    """Tipo de advertencia detectada en la auditoría de Source."""
+    FEW_TRACKS   = "FEW_TRACKS"    # Álbum con menos pistas que el umbral mínimo
+    SHORT_TRACKS  = "SHORT_TRACKS"  # Mayoría de pistas con duración < 1 min (token expirado)
+
+
+@dataclass
+class AlbumWarning:
+    """
+    Advertencia producida por SourceAuditor para un álbum de Source.
+
+    folder       : ruta absoluta de la carpeta del álbum en Source
+    artist       : artista extraído de metadata (o carpeta padre si falla)
+    album        : nombre del álbum extraído de metadata (o nombre de carpeta)
+    warning_type : FEW_TRACKS | SHORT_TRACKS
+    detail       : descripción legible del problema, ej. "2 tracks (min: 3)"
+    track_count  : número de pistas encontradas
+    short_count  : número de pistas con duración < min_duration_sec (0 si N/A)
+    """
+    folder:       str
+    artist:       str
+    album:        str
+    warning_type: WarningType
+    detail:       str
+    track_count:  int  = 0
+    short_count:  int  = 0
+
